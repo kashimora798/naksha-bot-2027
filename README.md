@@ -101,6 +101,14 @@ To dominate Google search for Census 2027:
 
 ---
 
+## 🧾 Phase 2 family-data workspace
+
+- Open `/phase-two` for the mobile-first data organisation dashboard, or use Phase 2 from `/app`.
+- Phase 2 requires explicit consent before a workspace opens. The fictional sample is marked and is never counted as a real household.
+- Family records, consent, trial usage and audit entries are stored in this browser under per-user local-storage keys. Use **Export backup** before clearing browser data or moving devices.
+- Document OCR uses `tesseract.js` in the browser. The first run may download Tesseract worker/language assets; document images are not sent to the app's document API. Review OCR and smart-fill suggestions before saving.
+- Each HLB includes 10 free household inputs, with up to 10 members per household. Additional households use the ₹299 pack for 100 household scans for that one HLB. To enable live checkout, apply `supabase/migrations/20261219_phase2_entitlements.sql` and deploy the `create-phase2-payment` and `verify-phase2-payment` Supabase edge functions. Configure `CASHFREE_APP_ID`, `CASHFREE_SECRET_KEY`, `CASHFREE_ENV`, `SITE_URL`, and the existing Supabase environment variables. The ₹299 amount is enforced by the server; the webhook also verifies the order before granting credits.
+
 ## 🚀 Setup & Installation
 
 **Prerequisites:**

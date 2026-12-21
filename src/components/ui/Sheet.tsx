@@ -9,6 +9,9 @@ export interface SheetProps {
   maxWidth?: 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '3xl' | '4xl';
   sideOnDesktop?: 'center' | 'left' | 'right';
   showCloseButton?: boolean;
+  className?: string;
+  panelClassName?: string;
+  closeIcon?: React.ReactNode;
 }
 
 export const Sheet: React.FC<SheetProps> = ({
@@ -18,7 +21,10 @@ export const Sheet: React.FC<SheetProps> = ({
   children,
   maxWidth = 'md',
   sideOnDesktop = 'center',
-  showCloseButton = true
+  showCloseButton = true,
+  className = '',
+  panelClassName = '',
+  closeIcon
 }) => {
   const isDesktop = useMediaQuery('(min-width: 768px)');
   const [dragY, setDragY] = useState<number>(0);
@@ -89,7 +95,7 @@ export const Sheet: React.FC<SheetProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[5000] flex items-end justify-center sm:items-center p-0 sm:p-4 animate-fade-in"
+      className={`fixed inset-0 z-[5000] flex items-end justify-center sm:items-center p-0 sm:p-4 animate-fade-in ${className}`.trim()}
       role="dialog"
       aria-modal="true"
     >
@@ -106,7 +112,7 @@ export const Sheet: React.FC<SheetProps> = ({
           ref={sheetRef}
           className={`relative z-10 w-full ${maxWidthClasses[maxWidth]} bg-[var(--color-surface)] rounded-[var(--radius-xl)] shadow-[var(--shadow-lg)] border border-[var(--color-hairline)] overflow-hidden animate-modal-in flex flex-col max-h-[90vh] ${
             sideOnDesktop === 'left' ? 'sm:mr-auto sm:ml-0' : sideOnDesktop === 'right' ? 'sm:ml-auto sm:mr-0' : ''
-          }`}
+          } ${panelClassName}`.trim()}
         >
           {/* Header */}
           {(title || showCloseButton) && (
@@ -124,7 +130,7 @@ export const Sheet: React.FC<SheetProps> = ({
                   aria-label="Close"
                   className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--color-ink-secondary)] hover:bg-[var(--color-surface-2)] transition-colors cursor-pointer ml-auto"
                 >
-                  ✕
+                  {closeIcon || '✕'}
                 </button>
               )}
             </div>
@@ -149,7 +155,7 @@ export const Sheet: React.FC<SheetProps> = ({
             transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
             transition: isDragging ? 'none' : undefined
           }}
-          className="relative z-10 w-full bg-[var(--color-surface)] rounded-t-[var(--radius-xl)] shadow-[var(--shadow-lg)] border-t border-[var(--color-hairline)] overflow-hidden animate-sheet-up flex flex-col max-h-[85vh]"
+          className={`relative z-10 w-full bg-[var(--color-surface)] rounded-t-[var(--radius-xl)] shadow-[var(--shadow-lg)] border-t border-[var(--color-hairline)] overflow-hidden animate-sheet-up flex flex-col max-h-[85vh] ${panelClassName}`.trim()}
         >
           {/* Grabber Bar */}
           <div className="w-full pt-3 pb-2 flex items-center justify-center cursor-grab active:cursor-grabbing shrink-0">
@@ -172,7 +178,7 @@ export const Sheet: React.FC<SheetProps> = ({
                   aria-label="Close"
                   className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--color-ink-secondary)] hover:bg-[var(--color-surface-2)] transition-colors cursor-pointer ml-auto"
                 >
-                  ✕
+                  {closeIcon || '✕'}
                 </button>
               )}
             </div>

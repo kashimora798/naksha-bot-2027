@@ -6,6 +6,7 @@ import { HelmetProvider } from "react-helmet-async";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import "./index.css";
+import "./phase-two.css";
 import { LanguageProvider } from "./lib/i18n";
 import { TolgeeProvider } from "@tolgee/react";
 import { tolgee } from "./lib/tolgee";
@@ -30,6 +31,7 @@ L.Icon.Default.mergeOptions({
   shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
 });
 import App from "./App";
+import PhaseTwoRoute from "./screens/PhaseTwoRoute";
 import TermsScreen from "./screens/TermsScreen";
 import RefundScreen from "./screens/RefundScreen";
 import ContactScreen from "./screens/ContactScreen";
@@ -72,6 +74,7 @@ createRoot(document.getElementById("root")!).render(
           <Routes>
             <Route path="/" element={<LandingScreen />} />
             <Route path="/app" element={<App />} />
+            <Route path="/phase-two" element={<PhaseTwoRoute />} />
             
             <Route path="/live-dashboard" element={<SessionsDashboard />} />
             <Route path="/live-session/:id" element={<SessionDetailScreen />} />

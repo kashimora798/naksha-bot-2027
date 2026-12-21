@@ -74,8 +74,23 @@ serve(async (req) => {
         const isDonation = orderId.startsWith('don_')
         const isLive = orderId.startsWith('live_')
         const isLiveRegen = orderId.startsWith('lrg_')
+        const isPhase2 = orderId.startsWith('p2_')
  
-        if (isDonation) {
+        if (isPhase2) {
+          const { data: entitlement } = await supabaseAdmin
+            .from('phase2_entitlements')
+            .select('id, paid')
+            .eq('payment_id', orderId)
+            .maybeSingle()
+          if (entitlement && !entitlement.paid) {
+            await supabaseAdmin.from('phase2_entitlements').update({
+              paid: true,
+              paid_credits: 100,
+              payment_status: 'paid',
+              updated_at: new Date().toISOString(),
+            }).eq('id', entitlement.id)
+          }
+        } else if (isDonation) {
           const { data: don } = await supabaseAdmin
             .from('donations')
             .select('id, payment_status')
@@ -123,10 +138,14 @@ serve(async (req) => {
       } else if (payload?.type === 'PAYMENT_FAILED_WEBHOOK') {
         if (orderId.startsWith('don_')) {
           await supabaseAdmin.from('donations').update({ payment_status: 'failed' }).eq('payment_id', orderId)
+        } else if (orderId.startsWith('p2_')) {
+          await supabaseAdmin.from('phase2_entitlements').update({ payment_status: 'failed', updated_at: new Date().toISOString() }).eq('payment_id', orderId)
         }
       } else if (payload?.type === 'ORDER_EXPIRED_WEBHOOK' || payload?.type === 'PAYMENT_USER_DROPPED_WEBHOOK') {
         if (orderId.startsWith('don_')) {
           await supabaseAdmin.from('donations').update({ payment_status: 'abandoned' }).eq('payment_id', orderId)
+        } else if (orderId.startsWith('p2_')) {
+          await supabaseAdmin.from('phase2_entitlements').update({ payment_status: 'abandoned', updated_at: new Date().toISOString() }).eq('payment_id', orderId)
         }
       }
     }

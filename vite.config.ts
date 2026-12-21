@@ -16,6 +16,9 @@ export default defineConfig({
     },
   },
   server: {
+    host: '0.0.0.0',
+    // Arena previews are forwarded through a sandbox-specific hostname.
+    allowedHosts: true,
     proxy: {
       '/api': {
         target: 'https://www.examsetu.dev',

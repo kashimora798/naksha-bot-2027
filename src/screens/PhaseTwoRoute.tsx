@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
+import AccountConsentGate from '../components/AccountConsentGate';
 import PhaseTwoDashboard from './PhaseTwoDashboard';
 
 /** The standalone preview route uses the same Supabase auth session as /app. */
 export default function PhaseTwoRoute() {
+  const navigate = useNavigate();
   const [user, setUser] = useState<any>(null);
   const [userProfile, setUserProfile] = useState<any>(null);
 
@@ -27,9 +30,21 @@ export default function PhaseTwoRoute() {
     return () => { cancelled = true; };
   }, [user?.id]);
 
-  return <PhaseTwoDashboard
-    user={user}
-    userProfile={userProfile}
-    onProfileUpdated={setUserProfile}
-  />;
+  return (
+    <AccountConsentGate user={user}>
+      <PhaseTwoDashboard
+        user={user}
+        userProfile={userProfile}
+        onProfileUpdated={setUserProfile}
+        onSwitchPhase={() => {
+          try {
+            localStorage.setItem('nakshabot_dashboard_view', 'phase1');
+          } catch {
+            // ignore storage errors
+          }
+          navigate('/app');
+        }}
+      />
+    </AccountConsentGate>
+  );
 }

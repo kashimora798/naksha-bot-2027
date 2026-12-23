@@ -10,6 +10,7 @@ import MapWorkspace from './screens/MapWorkspace';
 import PreviewScreen from './screens/PreviewScreen';
 import AIMapStep from './screens/AIMapStep';
 import DashboardScreen from './screens/DashboardScreen';
+import PhaseTwoDashboard from './screens/PhaseTwoDashboard';
 import LiveSurveyScreen from './screens/LiveSurveyScreen';
 import CanvasBlockScreen from './screens/CanvasBlockScreen';
 import SessionsDashboard from './screens/SessionsDashboard';
@@ -18,6 +19,7 @@ import OnboardingScreen from './screens/OnboardingScreen';
 import SatExtractorWorkspace from './screens/SatExtractorWorkspace';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import DonationPopup from './components/DonationPopup';
+import AccountConsentGate from './components/AccountConsentGate';
 
 const DEFAULT_MAP_DATA: MapData = {
   hlbNumber: '', center: { lat: 26.4499, lng: 80.3319 },
@@ -41,6 +43,21 @@ export default function App() {
   const [isDemoMode, setIsDemoMode] = useState(false);
   const [userProfile, setUserProfile] = useState<any>(null);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [dashboardView, setDashboardView] = useState<'phase1' | 'phase2'>(() => {
+    try {
+      return localStorage.getItem('nakshabot_dashboard_view') === 'phase1' ? 'phase1' : 'phase2';
+    } catch {
+      return 'phase2';
+    }
+  });
+  const switchDashboardView = (next: 'phase1' | 'phase2') => {
+    setDashboardView(next);
+    try {
+      localStorage.setItem('nakshabot_dashboard_view', next);
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const navigate = useNavigate();
   // To track when we should actually save vs initial load
@@ -302,6 +319,65 @@ export default function App() {
   const isSignedIn = !!session;
   const user = session?.user;
 
+  // ─── Unified dashboard actions (one dashboard for Phase 1 maps + Phase 2 families) ───
+  const loadProjectFromDashboard = (id: string, data: Partial<MapData>) => {
+    setProjectId(id);
+    setIsDemoMode(false);
+    setMapData({ ...DEFAULT_MAP_DATA, ...profileMapDefaults(), ...data, projectId: id, enumeratorName: user?.user_metadata?.full_name || user?.email || 'Surveyor' });
+    isInitialLoad.current = true;
+    const pMode = (data as any)?.mode;
+    if (pMode === 'canvas') {
+      setPreviewSource(11);
+      setStep(11);
+    } else if (pMode === 'sat-extractor' || pMode === 'satellite') {
+      setStep(15);
+    } else if (pMode === 'live-survey') {
+      setStep(10);
+    } else if (data.blocks && data.blocks.length > 0) setStep(8);
+    else if (data.symbols && data.symbols.length > 0) setStep(5);
+    else if (data.roads && data.roads.length > 0) setStep(4);
+    else setStep(3);
+  };
+
+  const startNewProjectFromDashboard = (initialData?: Partial<MapData>) => {
+    setMapData({ ...DEFAULT_MAP_DATA, ...profileMapDefaults(), ...initialData, enumeratorName: user?.user_metadata?.full_name || user?.email || 'Surveyor' });
+    setProjectId(null);
+    setIsDemoMode(false);
+    isInitialLoad.current = true;
+    // A map needs a location first, unless a boundary was already extracted (GeoPDF).
+    setStep(initialData?.mode === 'sat-extractor' ? 15 : (initialData?.boundaryPins && initialData.boundaryPins.length > 0 ? 3 : 2));
+  };
+
+  const startBlockMapFromDashboard = (hlb?: string) => {
+    setMapData({ ...DEFAULT_MAP_DATA, ...profileMapDefaults(), enumeratorName: user?.user_metadata?.full_name || user?.email || 'Surveyor', mode: 'canvas', hlbNumber: hlb || '' } as MapData);
+    setProjectId(null);
+    setIsDemoMode(false);
+    isInitialLoad.current = true;
+    setPreviewSource(11);
+    setStep(2);
+  };
+
+  // Deep links from /phase-two: /app?openProject=<id> or /app?newMapHlb=<hlb>[&kind=block]
+  const deepLinkHandled = useRef(false);
+  useEffect(() => {
+    if (!isLoaded || !user?.id || deepLinkHandled.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const openId = params.get('openProject');
+    const newHlb = params.get('newMapHlb');
+    if (!openId && !newHlb) return;
+    deepLinkHandled.current = true;
+    window.history.replaceState({}, document.title, window.location.pathname);
+    if (openId) {
+      supabase.from('projects').select('*').eq('id', openId).maybeSingle().then(({ data }) => {
+        if (data) loadProjectFromDashboard(data.id, { ...data.data, paymentStatus: data.payment_status, exportCount: data.export_count });
+      });
+    } else if (newHlb) {
+      if (params.get('kind') === 'block') startBlockMapFromDashboard(newHlb);
+      else startNewProjectFromDashboard({ hlbNumber: newHlb });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLoaded, user?.id]);
+
   useEffect(() => {
     if (isSignedIn && step > 0) {
       document.body.style.overflow = 'hidden';
@@ -414,24 +490,13 @@ export default function App() {
     // screens; steps 2-8 fall through to the shared map shell below so navigation
     // never lands on a blank screen.
     if (step === 0) {
-      return <div className="min-h-screen bg-gray-50 flex flex-col font-noto-sans text-[var(--color-charcoal)]">
-        <DashboardScreen
-          user={session?.user}
-          userProfile={userProfile}
-          onLoadProject={(id, d) => { setProjectId(id); setMapData(prev => ({...prev, ...d, projectId: id, paymentStatus: (d as any).payment_status})); const m = (d as any)?.mode; setStep(m === 'sat-extractor' || m === 'satellite' ? 15 : m === 'canvas' ? 11 : 3); }}
-          onNewProject={(initialData) => { setMapData({ ...DEFAULT_MAP_DATA, ...initialData }); setProjectId(null); setStep(initialData?.mode === 'sat-extractor' ? 15 : (initialData?.hlbNumber ? 3 : 1)); }}
-          onLiveSurvey={(initialData) => {
-            if (initialData) {
-              update({ ...initialData });
-            }
-            setStep(10);
-          }}
-          onResumeLiveSurvey={(id) => { setResumeSessionId(id); setStep(10); }}
+      return (
+        <PhaseTwoDashboard
+          user={null}
+          userProfile={null}
           onDemoMap={() => { setMapData(DEFAULT_MAP_DATA); setProjectId(null); setIsDemoMode(true); setStep(2); }}
-          onCanvasBlockMap={() => { setMapData({ ...DEFAULT_MAP_DATA, mode: 'canvas' }); setProjectId(null); setIsDemoMode(false); isInitialLoad.current = true; setStep(1); }}
-          onSatExtractorMap={() => setStep(15)}
         />
-      </div>;
+      );
     }
 
     if (step === 1) {
@@ -453,73 +518,63 @@ export default function App() {
 
   if (isSignedIn && step === 0) {
     const needsOnboarding = !userProfile || !userProfile.onboarding_completed;
-    
+
     if (needsOnboarding) {
-      return <OnboardingScreen user={user} onComplete={(profile) => setUserProfile(profile)} />;
+      return (
+        <AccountConsentGate user={user}>
+          <OnboardingScreen user={user} onComplete={(profile) => setUserProfile(profile)} />
+        </AccountConsentGate>
+      );
+    }
+
+    if (dashboardView === 'phase1') {
+      return (
+        <AccountConsentGate user={user}>
+          <DashboardScreen
+            user={user}
+            userProfile={userProfile}
+            onProfileUpdated={(prof) => setUserProfile(prof)}
+            onLoadProject={loadProjectFromDashboard}
+            onNewProject={startNewProjectFromDashboard}
+            onLiveSurvey={() => { setResumeSessionId(null); setStep(10); }}
+            onResumeLiveSurvey={(id) => { setResumeSessionId(id); setStep(10); }}
+            onDemoMap={() => {
+              setMapData(DEFAULT_MAP_DATA);
+              setProjectId(null);
+              setIsDemoMode(true);
+              setStep(2);
+            }}
+            onCanvasBlockMap={startBlockMapFromDashboard}
+            onSatExtractorMap={() => startNewProjectFromDashboard({ mode: 'sat-extractor' } as Partial<MapData>)}
+            onSwitchPhase={() => switchDashboardView('phase2')}
+          />
+        </AccountConsentGate>
+      );
     }
 
     return (
-      <DashboardScreen
-        user={user}
-        userProfile={userProfile}
-        onProfileUpdated={(prof) => setUserProfile(prof)}
-        onLoadProject={(id, data) => {
-          setProjectId(id);
-          setIsDemoMode(false);
-          setMapData({ ...DEFAULT_MAP_DATA, ...profileMapDefaults(), ...data, projectId: id, enumeratorName: user?.user_metadata?.full_name || user?.email || 'Surveyor' });
-          isInitialLoad.current = true;
-          const pMode = (data as any)?.mode;
-          if (pMode === 'canvas') {
-            setPreviewSource(11);
-            setStep(11);
-          } else if (pMode === 'sat-extractor' || pMode === 'satellite') {
-            setStep(15);
-          } else if (pMode === 'live-survey') {
-            setStep(10);
-          } else {
-            if (data.blocks && data.blocks.length > 0) setStep(8);
-            else if (data.symbols && data.symbols.length > 0) setStep(5);
-            else if (data.roads && data.roads.length > 0) setStep(4);
-            else if (data.boundaryClosed) setStep(3);
-            else setStep(3);
-          }
-        }}
-        onNewProject={(initialData) => {
-          setMapData({ ...DEFAULT_MAP_DATA, ...profileMapDefaults(), ...initialData, enumeratorName: user?.user_metadata?.full_name || user?.email || 'Surveyor' });
-          setProjectId(null);
-          setIsDemoMode(false);
-          isInitialLoad.current = true;
-          setStep(initialData?.mode === 'sat-extractor' ? 15 : (initialData?.hlbNumber ? 3 : 2));
-        }}
-        onLiveSurvey={(initialData) => {
-          if (initialData) {
-            update({ ...initialData });
-          }
-          setStep(10);
-        }}
-        onResumeLiveSurvey={(sessionId) => {
-          navigate(`/live-session/${sessionId}`);
-        }}
-        onDemoMap={() => {
-          setMapData(DEFAULT_MAP_DATA);
-          setProjectId(null);
-          setIsDemoMode(true);
-          setStep(2);
-        }}
-        onCanvasBlockMap={() => {
-          setMapData({ ...DEFAULT_MAP_DATA, ...profileMapDefaults(), enumeratorName: user?.user_metadata?.full_name || user?.email || 'Surveyor', mode: 'canvas' });
-          setProjectId(null);
-          setIsDemoMode(false);
-          isInitialLoad.current = true;
-          setPreviewSource(11);
-          setStep(2);
-        }}
-        onSatExtractorMap={() => setStep(15)}
-      />
+      <AccountConsentGate user={user}>
+        <PhaseTwoDashboard
+          user={user}
+          userProfile={userProfile}
+          onProfileUpdated={(prof) => setUserProfile(prof)}
+          onLoadProject={loadProjectFromDashboard}
+          onNewProject={startNewProjectFromDashboard}
+          onDemoMap={() => {
+            setMapData(DEFAULT_MAP_DATA);
+            setProjectId(null);
+            setIsDemoMode(true);
+            setStep(2);
+          }}
+          onCanvasBlockMap={startBlockMapFromDashboard}
+          onSwitchPhase={() => switchDashboardView('phase1')}
+        />
+      </AccountConsentGate>
     );
   }
 
   return (
+    <AccountConsentGate user={isSignedIn ? user : null}>
     <div className="h-screen w-screen overflow-hidden bg-gray-50 flex flex-col relative">
       {step >= 2 && step < 9 && (
         <AppHeader
@@ -533,7 +588,7 @@ export default function App() {
       )}
       <div className="flex-1 relative overflow-hidden min-h-0">
         <ErrorBoundary>
-        {step === 2 && <div className="h-full overflow-auto"><SMSParseScreen onComplete={(h, c, d, s, bp) => { update({ hlbNumber: h, center: c, district: d || 'Unknown', state: s || 'Unknown', boundaryPins: bp || [], boundaryClosed: !!bp, isAutoFetched: !!bp }); if (mapData.mode === 'canvas') { setStep(11); } else { setStep(3); } }} onBack={() => setStep(0)} isDemoMode={isDemoMode} userId={user?.id} /></div>}
+        {step === 2 && <div className="h-full overflow-auto"><SMSParseScreen onComplete={(h, c, d, s, bp) => { update({ hlbNumber: mapData.hlbNumber || h, center: c, district: d || 'Unknown', state: s || 'Unknown', boundaryPins: bp || [], boundaryClosed: !!bp, isAutoFetched: !!bp }); if (mapData.mode === 'canvas') { setStep(11); } else { setStep(3); } }} onBack={() => setStep(0)} isDemoMode={isDemoMode} userId={user?.id} /></div>}
         {/* MapWorkspace is kept permanently mounted (never conditionally removed)
             once the user enters the map flow. We toggle visibility with display:none
             so the Leaflet map instance stays alive across tab switches, preventing
@@ -643,5 +698,6 @@ export default function App() {
         }}
       />
     </div>
+    </AccountConsentGate>
   );
 }

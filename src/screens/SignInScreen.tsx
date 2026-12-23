@@ -1,16 +1,34 @@
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
+import { safeReturnPath } from '../lib/phase-two';
+import {
+  ACCOUNT_CONSENT_ITEMS,
+  ACCOUNT_CONSENT_VERSION,
+  isCompleteAccountConsent,
+  storePendingPreAuthConsent,
+  type AccountConsentAcknowledgements,
+} from '../lib/account-consent';
+
+const INITIAL_ACK: AccountConsentAcknowledgements = {
+  arrangementOnlyNotVerification: false,
+  voluntaryAndUserControlled: false,
+  sensitiveIdsMaskedByDefault: false,
+};
 
 export default function SignInScreen() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const returnTo = safeReturnPath(searchParams.get('returnTo'), '/app');
   const [loading, setLoading] = useState(true);
+  const [ack, setAck] = useState<AccountConsentAcknowledgements>(INITIAL_ACK);
+  const [consentError, setConsentError] = useState('');
 
   useEffect(() => {
     // Check if user is already logged in
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session) {
-        navigate('/app');
+        navigate(returnTo, { replace: true });
       }
       setLoading(false);
     });
@@ -18,47 +36,93 @@ export default function SignInScreen() {
     // Listen for auth changes (in case they just logged in)
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       if (session) {
-        navigate('/app');
+        navigate(returnTo, { replace: true });
       }
     });
 
     return () => subscription.unsubscribe();
-  }, [navigate]);
+  }, [navigate, returnTo]);
+
+  const allConfirmed = isCompleteAccountConsent(ack);
 
   const signInWithGoogle = async () => {
+    if (!allConfirmed) {
+      setConsentError('Please confirm all three privacy and purpose disclosures before continuing.');
+      return;
+    }
+    setConsentError('');
+    storePendingPreAuthConsent(ack);
     await supabase.auth.signInWithOAuth({
       provider: 'google',
-      options: { redirectTo: window.location.origin + '/app' }
+      options: { redirectTo: window.location.origin + returnTo }
     });
   };
 
   if (loading) return null;
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-12 sm:px-6 lg:px-8 relative overflow-hidden">
+    <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-10 px-4 sm:px-6 lg:px-8 relative overflow-hidden">
       {/* Background decoration */}
       <div className="absolute top-[-10%] left-[-10%] w-96 h-96 bg-orange-400 rounded-full mix-blend-multiply filter blur-3xl opacity-30 animate-blob"></div>
       <div className="absolute bottom-[-10%] right-[-10%] w-96 h-96 bg-teal-400 rounded-full mix-blend-multiply filter blur-3xl opacity-30 animate-blob animation-delay-2000"></div>
 
-      <div className="sm:mx-auto sm:w-full sm:max-w-md relative z-10">
+      <div className="sm:mx-auto sm:w-full sm:max-w-lg relative z-10">
         <div className="flex justify-center">
           <img src="/logo.png" alt="NakshaBot Logo" className="w-12 h-12 object-contain" />
         </div>
-        <h2 className="mt-6 text-center text-3xl font-extrabold text-slate-900 font-public-sans">
+        <h2 className="mt-5 text-center text-3xl font-extrabold text-slate-900 font-public-sans">
           Sign in to NakshaBot
         </h2>
         <p className="mt-2 text-center text-sm text-slate-600">
-          Official Enumerator Tool for Census 2027
+          Enumerator Mapping &amp; Household Arrangement Tool
         </p>
       </div>
 
-      <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md relative z-10">
-        <div className="bg-white/80 backdrop-blur-xl py-8 px-4 shadow-xl border border-white/50 sm:rounded-3xl sm:px-10">
-          
-          <div className="mt-2">
+      <div className="mt-6 sm:mx-auto sm:w-full sm:max-w-lg relative z-10">
+        <div className="bg-white/90 backdrop-blur-xl py-7 px-5 shadow-xl border border-white/60 rounded-3xl sm:px-8 space-y-5">
+          <div>
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-orange-600">
+              Before you sign in · {ACCOUNT_CONSENT_VERSION}
+            </p>
+            <p className="mt-1 text-xs text-slate-600">
+              Review and confirm each safeguard below. Your explicit consent is recorded to your account after Google sign-in.
+            </p>
+          </div>
+
+          <div className="space-y-2.5">
+            {ACCOUNT_CONSENT_ITEMS.map(item => (
+              <label
+                key={item.key}
+                className="flex items-start gap-3 rounded-2xl border border-slate-200 bg-slate-50/80 p-3 cursor-pointer hover:border-orange-300 transition-colors"
+              >
+                <input
+                  type="checkbox"
+                  checked={ack[item.key]}
+                  onChange={e => {
+                    setAck(prev => ({ ...prev, [item.key]: e.target.checked }));
+                    setConsentError('');
+                  }}
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 text-orange-600 focus:ring-orange-500"
+                />
+                <span className="text-xs leading-relaxed text-slate-700">
+                  <strong className="block text-slate-900">{item.title}</strong>
+                  {item.detail}
+                </span>
+              </label>
+            ))}
+          </div>
+
+          {consentError && (
+            <p role="alert" className="rounded-xl bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
+              {consentError}
+            </p>
+          )}
+
+          <div>
             <button
               onClick={signInWithGoogle}
-              className="w-full flex justify-center items-center gap-3 py-4 px-4 border border-slate-300 rounded-xl shadow-sm bg-white text-md font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-orange-500 transition-colors"
+              disabled={!allConfirmed}
+              className="w-full flex justify-center items-center gap-3 py-3.5 px-4 border border-slate-300 rounded-xl shadow-sm bg-white text-md font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-orange-500 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
             >
               <svg className="w-6 h-6" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                 <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>

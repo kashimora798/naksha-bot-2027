@@ -1,12 +1,24 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import { idbStore, SurveySession } from '../lib/idb';
 import type { MapData } from '../types';
 import ProfileScreen from './ProfileScreen';
 import DonationPopup from '../components/DonationPopup';
+import HlbCleanupSheet from '../components/phase-two/HlbCleanupSheet';
+import {
+  buildHlbRegistry,
+  fetchUserHlbSelections,
+  loadLocalHlbSelections,
+  persistUserHlbSelection,
+  type HlbCandidate,
+  type HlbGroup,
+  type HlbSelectionRecord,
+  type HlbSelectionStatus,
+} from '../lib/hlb-registry';
 import { useTranslation, LanguageSelector } from '../lib/i18n';
 import { AppShell } from '../components/AppShell';
+import PhaseToggle from '../components/PhaseToggle';
 import { Button, IconButton, Card, Badge, Input, Sheet, Skeleton } from '../components/ui';
 
 export interface Project {
@@ -32,6 +44,7 @@ interface Props {
   onCanvasBlockMap?: () => void;
   onProfileUpdated?: (profile: any) => void;
   onSatExtractorMap?: () => void;
+  onSwitchPhase?: () => void;
 }
 
 export default function DashboardScreen({
@@ -44,7 +57,8 @@ export default function DashboardScreen({
   onDemoMap,
   onCanvasBlockMap,
   onProfileUpdated,
-  onSatExtractorMap
+  onSatExtractorMap,
+  onSwitchPhase,
 }: Props) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -55,6 +69,8 @@ export default function DashboardScreen({
   const [showProfile, setShowProfile] = useState(false);
   const [liveSessions, setLiveSessions] = useState<SurveySession[]>([]);
   const [showDemoModal, setShowDemoModal] = useState(false);
+  const [hlbSelections, setHlbSelections] = useState<Record<string, HlbSelectionRecord>>(() => loadLocalHlbSelections(user?.id));
+  const [showHlbCleanup, setShowHlbCleanup] = useState(false);
 
   // Advanced Auto-Map States
   const [showAdvancedMapModal, setShowAdvancedMapModal] = useState(false);
@@ -147,12 +163,55 @@ export default function DashboardScreen({
     loadProjects();
   }, [user?.id]);
 
-  // Load IDB live survey sessions
+  // Load user-scoped IDB live survey sessions and HLB cleanup selections
   useEffect(() => {
-    idbStore.getAllSessions().then(sessions => {
+    idbStore.getSessionsForUser(user?.id).then(sessions => {
       setLiveSessions(sessions.sort((a, b) => b.startTime - a.startTime));
     }).catch(() => {});
-  }, []);
+  }, [user?.id]);
+
+  useEffect(() => {
+    setHlbSelections(loadLocalHlbSelections(user?.id));
+    if (!user?.id) return;
+    let cancelled = false;
+    fetchUserHlbSelections(user.id).then(merged => {
+      if (!cancelled) setHlbSelections(merged);
+    });
+    return () => { cancelled = true; };
+  }, [user?.id]);
+
+  const hlbRegistry = useMemo(
+    () => buildHlbRegistry({
+      projects,
+      assignedProjects,
+      liveSessions,
+      selections: hlbSelections,
+    }),
+    [projects, assignedProjects, liveSessions, hlbSelections],
+  );
+
+  const handleKeepHlbGroup = async (group: HlbGroup, candidate?: HlbCandidate) => {
+    const chosen = candidate || group.canonical;
+    const updated = await persistUserHlbSelection(user?.id, hlbSelections, {
+      hlbKey: group.groupKey,
+      status: 'active',
+      canonicalSourceId: chosen.sourceId,
+      canonicalMode: chosen.mode,
+      updatedAt: new Date().toISOString(),
+    });
+    setHlbSelections(updated);
+  };
+
+  const handleSetHlbGroupStatus = async (group: HlbGroup, status: HlbSelectionStatus) => {
+    const updated = await persistUserHlbSelection(user?.id, hlbSelections, {
+      hlbKey: group.groupKey,
+      status,
+      canonicalSourceId: status === 'active' ? group.canonical.sourceId : null,
+      canonicalMode: status === 'active' ? group.canonical.mode : null,
+      updatedAt: new Date().toISOString(),
+    });
+    setHlbSelections(updated);
+  };
 
   const handleDeleteUI = async (e: React.MouseEvent, project: Project) => {
     e.stopPropagation();
@@ -234,9 +293,10 @@ export default function DashboardScreen({
   // TODO(data): wire team member count to real team table when schema supports organization teams
   const teamMemberCount = 1;
 
-  // Filter projects by search query and status filter
-  const deskProjects = projects.filter((p: any) => p.data?.mode !== 'canvas');
-  const canvasProjects = projects.filter((p: any) => p.data?.mode === 'canvas');
+  // Filter projects by user curation (hide rejected or superseded duplicates), search query, and status filter
+  const visibleCuratedProjects = projects.filter(p => !hlbRegistry.rejectedSourceIds.has(p.id));
+  const deskProjects = visibleCuratedProjects.filter((p: any) => p.data?.mode !== 'canvas');
+  const canvasProjects = visibleCuratedProjects.filter((p: any) => p.data?.mode === 'canvas');
 
   const filterProject = (p: Project) => {
     const syms: any[] = p.data?.symbols || [];
@@ -422,6 +482,12 @@ export default function DashboardScreen({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {onSwitchPhase && (
+              <PhaseToggle
+                active="phase1"
+                onSwitch={phase => { if (phase === 'phase2') onSwitchPhase(); }}
+              />
+            )}
             <IconButton
               onClick={() => setShowAnnouncementsModal(true)}
               aria-label="View Announcements"
@@ -538,6 +604,77 @@ export default function DashboardScreen({
             </div>
           </section>
         )}
+
+        {/* ── Phase 2: Household Survey Entry & HLB Cleanup Bar ── */}
+        <section className="rounded-[var(--radius-lg)] border border-[var(--color-accent)]/25 bg-gradient-to-r from-[var(--color-accent-tint)]/70 via-[var(--color-surface)] to-[var(--color-surface)] p-4 sm:p-5 shadow-[var(--shadow-sm)]">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="accent" size="sm">Phase 2 · Household Survey</Badge>
+                <span className="text-xs font-semibold text-[var(--color-ink-secondary)]">
+                  {hlbRegistry.activeReady.length} ready HLB{hlbRegistry.activeReady.length === 1 ? '' : 's'}
+                </span>
+                {hlbRegistry.reviewQueue.length > 0 && (
+                  <Badge variant="warning" size="sm">
+                    {hlbRegistry.reviewQueue.length} need cleanup
+                  </Badge>
+                )}
+              </div>
+              <h3 className="mt-1.5 text-base font-bold font-public-sans text-[var(--color-ink)]">
+                Organise household records for your clean Phase 1 HLBs
+              </h3>
+              <p className="mt-0.5 text-xs text-[var(--color-ink-secondary)]">
+                Launch Phase 2 directly from a deduplicated HLB, or review duplicate, incomplete, and invalid drafts first.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {hlbRegistry.allGroups.length > 0 && (
+                <Button
+                  variant="tinted"
+                  size="sm"
+                  onClick={() => setShowHlbCleanup(true)}
+                >
+                  Review & Clean Up HLBs{hlbRegistry.reviewQueue.length > 0 ? ` (${hlbRegistry.reviewQueue.length})` : ''}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                onClick={() => {
+                  const firstReady = hlbRegistry.activeReady[0]?.hlbKey;
+                  navigate(firstReady ? `/phase-two?hlb=${encodeURIComponent(firstReady)}` : '/phase-two');
+                }}
+              >
+                Open Phase 2 →
+              </Button>
+            </div>
+          </div>
+
+          {hlbRegistry.activeReady.length > 0 && (
+            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[var(--color-hairline)] pt-3">
+              <span className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-tertiary)]">Ready HLBs:</span>
+              {hlbRegistry.activeReady.slice(0, 6).map(group => (
+                <button
+                  key={group.groupKey}
+                  type="button"
+                  onClick={() => navigate(`/phase-two?hlb=${encodeURIComponent(group.hlbKey)}`)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-hairline)] bg-[var(--color-surface)] px-3 py-1 text-xs font-bold text-[var(--color-ink)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] transition-colors"
+                >
+                  <span>HLB {group.hlbKey}</span>
+                  <span className="text-[10px] font-normal text-[var(--color-ink-tertiary)]">→</span>
+                </button>
+              ))}
+              {hlbRegistry.activeReady.length > 6 && (
+                <button
+                  type="button"
+                  onClick={() => setShowHlbCleanup(true)}
+                  className="text-xs font-bold text-[var(--color-accent)]"
+                >
+                  +{hlbRegistry.activeReady.length - 6} more
+                </button>
+              )}
+            </div>
+          )}
+        </section>
 
         {/* ── Quick Actions Row (5 action tiles: all neutral surface-2, with --color-accent-tint reserved strictly for "Make a Map") ── */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
@@ -871,6 +1008,15 @@ export default function DashboardScreen({
       />
 
       {/* Profile Modal */}
+      <HlbCleanupSheet
+        open={showHlbCleanup}
+        registry={hlbRegistry}
+        onClose={() => setShowHlbCleanup(false)}
+        onKeepGroup={handleKeepHlbGroup}
+        onSetGroupStatus={handleSetHlbGroupStatus}
+        onOpenInPhaseTwo={(hlbKey) => navigate(`/phase-two?hlb=${encodeURIComponent(hlbKey)}`)}
+      />
+
       {showProfile && (
         <ProfileScreen
           user={user}

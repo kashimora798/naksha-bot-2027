@@ -1,30 +1,98 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
+import { idbStore, type SurveySession } from '../lib/idb';
 import { Button, Sheet } from '../components/ui';
+import PhaseToggle from '../components/PhaseToggle';
 import { Icon, type IconName } from '../components/phase-two/Icons';
-import ConsentSheet from '../components/phase-two/ConsentSheet';
+import HlbCleanupSheet from '../components/phase-two/HlbCleanupSheet';
+import HlbWipeSheet from '../components/phase-two/HlbWipeSheet';
 import PlanSheet from '../components/phase-two/PlanSheet';
-import FamilyWorkspace from '../components/phase-two/FamilyWorkspace';
+import VaultSheet, { type VaultStatus } from '../components/phase-two/VaultSheet';
+import FamilyWorkspace, { type RegisterPdfFormat } from '../components/phase-two/FamilyWorkspace';
+import GeoPdfMapSheet from '../components/home/GeoPdfMapSheet';
 import ProfileScreen from './ProfileScreen';
 import {
-  allocateHousehold,
-  createSampleFamily,
-  familyHead,
+  buildHlbRegistry,
+  checkCanAddHlb,
+  fetchUserHlbSelections,
+  isValidHlbCode,
+  loadLocalHlbSelections,
+  MAX_HLBS_PER_ACCOUNT,
+  ownedHlbKeys,
+  persistUserHlbSelection,
+  type HlbCandidate,
+  type HlbGroup,
+  type HlbSelectionRecord,
+  type HlbSelectionStatus,
+  type RegistryProjectInput,
+} from '../lib/hlb-registry';
+import {
+  accountTrialLimit,
+  accountTrialRemaining,
+  accountTrialUsed,
+  allocateHouseholdForAccount,
+  createConsentRecord,
+  emptyPhaseTwoState,
+  entitlementFromServer,
+  formatInrFromPaise,
   getEntitlement,
-  householdCount,
-  memberName,
+  hlbAccountTrialRemaining,
+  isActiveConsent,
+  normalizeHlb,
   PHASE_TWO_PLAN,
-  trialRemaining,
+  planFromServer,
+  type ConsentAcknowledgements,
   type FamilyRecord,
   type HlbEntitlement,
+  type PhaseTwoPlanConfig,
   type PhaseTwoState,
 } from '../lib/phase-two';
 import {
-  downloadPhaseTwoBackup,
-  loadPhaseTwoState,
-  persistPhaseTwoState,
+  DEFAULT_PHASE_TWO_POLICY_GATE,
+  policyGateFromServer,
+  purgeExpiredFamilies,
+  sanitizeFamilyForStorage,
+  sanitizeStateForStorage,
+  type PhaseTwoPolicyGate,
+} from '../lib/phase-two-privacy';
+import {
+  clearPhaseTwoState,
+  hasLegacyPlaintextState,
+  loadLegacyPlaintextState,
+  normalisePhaseTwoState,
 } from '../lib/phase-two-storage';
+import {
+  addBackupPassphrase,
+  buildEncryptedBackupEnvelope,
+  createAutoVaultWithRecoveryKey,
+  createEncryptedVault,
+  deleteEncryptedVault,
+  downloadEncryptedBackupFile,
+  hasEncryptedVault,
+  openVaultWithDeviceKey,
+  rotateVaultPassphrase,
+  saveEncryptedVaultState,
+  sessionHasBackupPassphrase,
+  sessionHasRecoveryKey,
+  unlockEncryptedVault,
+  unlockVaultWithRecoveryKey,
+  type UnlockedVaultSession,
+} from '../lib/phase-two-vault';
+import {
+  pullZeroKnowledgeVault,
+  pushZeroKnowledgeVault,
+  wipeRemoteHlbCiphertext,
+} from '../lib/phase-two-sync';
+import {
+  buildEncryptedHlbZipBackup,
+  downloadEncryptedHlbZipBackup,
+  downloadFamilyRegisterPdf,
+  downloadHlbRegisterPdf,
+  restoreEncryptedHlbBackupBytes,
+  wipeHlbFromState,
+} from '../lib/phase-two-export';
+import { terminateOcrWorkerPool } from '../lib/phase-two-ocr';
 
 export interface DashboardProject {
   id: string;
@@ -45,254 +113,995 @@ export interface PhaseTwoDashboardProps {
   onLiveSurvey?: (initialData?: any) => void;
   onResumeLiveSurvey?: (sessionId: string) => void;
   onDemoMap?: () => void;
-  onCanvasBlockMap?: () => void;
+  onCanvasBlockMap?: (hlb?: string) => void;
   onProfileUpdated?: (profile: any) => void;
   onSatExtractorMap?: () => void;
+  onSwitchPhase?: () => void;
 }
 
-type Section = 'overview' | 'hlbs' | 'scan' | 'plan' | 'phase1';
-type PendingAction = 'workspace' | 'sample' | null;
+type PendingOpen = { hlb: string } | null;
 
-const navItems: { id: Section; label: string; icon: IconName }[] = [
-  { id: 'overview', label: 'Overview', icon: 'home' },
-  { id: 'hlbs', label: 'HLBs', icon: 'hlb' },
-  { id: 'scan', label: 'Scan', icon: 'scan' },
-  { id: 'plan', label: 'Plan', icon: 'plan' },
-  { id: 'phase1', label: 'Phase 1', icon: 'map' },
-];
+/** Interface for one row on the home screen: one HLB = one row, whatever made it. */
+interface HlbRow {
+  hlb: string;
+  title: string;
+  location: string;
+  group?: HlbGroup;
+  mapLabel: string;
+  mapDone: boolean;
+  hasMap: boolean;
+  isAssigned: boolean;
+  families: number;
+  freeLeft: number;
+  paidLeft: number;
+  updatedAtMs: number;
+}
+
+const PENDING_ORDER_STORAGE_KEY = 'nakshabot_phase2_pending_order';
+const ADDED_HLBS_PREFIX = 'nakshabot_added_hlbs_v1_';
+const HELP_PHONES = ['9696240590', '8318810984'];
+
+// Consent the enumerator gave at sign-in (AccountConsentGate) is applied to each
+// HLB automatically — no extra consent screen before work.
+const AUTO_CONSENT_ACKS: ConsentAcknowledgements = {
+  purposeArrangementNotVerification: true,
+  onDeviceOcrAndVaultEncryption: true,
+  sensitiveIdsRedactedByDefault: true,
+  revocableAndRetentionBound: true,
+};
+
+function readPendingOrderId(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.sessionStorage.getItem(PENDING_ORDER_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function writePendingOrderId(orderId: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (orderId) window.sessionStorage.setItem(PENDING_ORDER_STORAGE_KEY, orderId);
+    else window.sessionStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
+  } catch {
+    // ignore storage errors in restricted browsing contexts
+  }
+}
+
+function readInitialHlbFromUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = new URLSearchParams(window.location.search).get('hlb');
+    return raw ? normalizeHlb(raw) : '';
+  } catch {
+    return '';
+  }
+}
+
+function loadAddedHlbs(userId?: string | null): string[] {
+  if (typeof window === 'undefined' || !userId) return [];
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(`${ADDED_HLBS_PREFIX}${userId}`) || '[]');
+    return Array.isArray(parsed) ? parsed.map(item => normalizeHlb(String(item))).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAddedHlbs(userId: string | null | undefined, list: string[]): void {
+  if (typeof window === 'undefined' || !userId) return;
+  try {
+    window.localStorage.setItem(`${ADDED_HLBS_PREFIX}${userId}`, JSON.stringify(Array.from(new Set(list))));
+  } catch {
+    // ignore
+  }
+}
+
+/** Recovery wrap of the cloud keyring: null = none, undefined = could not check. */
+async function fetchRemoteRecoveryWrap(userId: string): Promise<string | null | undefined> {
+  try {
+    const { data, error } = await supabase
+      .from('phase2_vault_keyrings')
+      .select('recovery_wrapped_dek')
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (error) return undefined;
+    return data ? String(data.recovery_wrapped_dek || '') : null;
+  } catch {
+    return undefined;
+  }
+}
+
+function mapStatusFor(candidate?: HlbCandidate): { label: string; done: boolean } {
+  if (!candidate) return { label: 'No map yet', done: false };
+  if (candidate.quality === 'complete') return { label: 'Map ready', done: true };
+  if (candidate.housesTotal > 0) {
+    return { label: `${candidate.housesNumbered}/${candidate.housesTotal} houses numbered`, done: false };
+  }
+  return { label: candidate.boundaryClosed ? 'Boundary drawn' : 'Map started', done: false };
+}
 
 export default function PhaseTwoDashboard({
   user,
   userProfile,
   onLoadProject,
   onNewProject,
+  onDemoMap,
+  onCanvasBlockMap,
   onProfileUpdated,
+  onSwitchPhase,
 }: PhaseTwoDashboardProps) {
   const navigate = useNavigate();
   const [projects, setProjects] = useState<DashboardProject[]>([]);
+  const [assignedProjects, setAssignedProjects] = useState<DashboardProject[]>([]);
+  const [liveSessions, setLiveSessions] = useState<SurveySession[]>([]);
+  const [hlbSelections, setHlbSelections] = useState<Record<string, HlbSelectionRecord>>(() => loadLocalHlbSelections(user?.id));
+  const [addedHlbs, setAddedHlbs] = useState<string[]>(() => loadAddedHlbs(user?.id));
+  const [hlbCleanupOpen, setHlbCleanupOpen] = useState(false);
+  const [hlbWipeOpen, setHlbWipeOpen] = useState(false);
+  const [hlbWipeBusy, setHlbWipeBusy] = useState(false);
+  const [hlbWipeError, setHlbWipeError] = useState('');
   const [projectError, setProjectError] = useState('');
   const [loadingProjects, setLoadingProjects] = useState(false);
-  const [phaseState, setPhaseState] = useState<PhaseTwoState>(() => loadPhaseTwoState(user?.id));
-  const [selectedHlb, setSelectedHlb] = useState('');
-  const [hlbInput, setHlbInput] = useState('');
-  const [hlbError, setHlbError] = useState('');
+  const [plan, setPlan] = useState<PhaseTwoPlanConfig>(PHASE_TWO_PLAN);
+  const [policyGate, setPolicyGate] = useState<PhaseTwoPolicyGate>(DEFAULT_PHASE_TWO_POLICY_GATE);
+  const [phaseState, setPhaseState] = useState<PhaseTwoState>(() => emptyPhaseTwoState());
+  const [vaultStatus, setVaultStatus] = useState<VaultStatus>('checking');
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [vaultError, setVaultError] = useState('');
+  const [vaultNotice, setVaultNotice] = useState('');
+  const [vaultRetentionDays, setVaultRetentionDays] = useState(DEFAULT_PHASE_TWO_POLICY_GATE.defaultRetentionDays);
+  const [hasLegacyPlaintext, setHasLegacyPlaintext] = useState(false);
+  const [hasCloudVault, setHasCloudVault] = useState(false);
+  const [hasBackupPassphrase, setHasBackupPassphrase] = useState(false);
+  const [hasRecoveryKey, setHasRecoveryKey] = useState(false);
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
+  const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState('');
+  const vaultSessionRef = useRef<UnlockedVaultSession | null>(null);
+  const pendingOpenRef = useRef<PendingOpen>(null);
+  const [selectedHlb, setSelectedHlb] = useState<string>(() => readInitialHlbFromUrl());
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
-  const [consentOpen, setConsentOpen] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
-  const [profileOpen, setProfileOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
   const [profileEditorOpen, setProfileEditorOpen] = useState(false);
-  const [pendingAction, setPendingAction] = useState<PendingAction>(null);
-  const [activeSection, setActiveSection] = useState<Section>('overview');
+  const [addHlbOpen, setAddHlbOpen] = useState(false);
+  const [addHlbInput, setAddHlbInput] = useState('');
+  const [addHlbError, setAddHlbError] = useState('');
+  const [mapChooserHlb, setMapChooserHlb] = useState<string | null>(null);
+  const [geoPdfHlb, setGeoPdfHlb] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
   const [paymentMessage, setPaymentMessage] = useState('');
+  const [paying, setPaying] = useState(false);
+  const [verifyingPayment, setVerifyingPayment] = useState(false);
+  const [pendingOrderId, setPendingOrderId] = useState<string | null>(() => readPendingOrderId());
   const paymentCheckStarted = useRef(false);
 
-  const firstProjectHlb = projects.find(project => project.data?.hlbNumber)?.data?.hlbNumber;
-  const activeHlb = String(selectedHlb || firstProjectHlb || '0042');
-  const entitlement = getEntitlement(phaseState, activeHlb);
-  const consentGiven = Boolean(phaseState.consents[activeHlb]);
-  const familiesForHlb = phaseState.families.filter(family => family.hlb === activeHlb);
-  const realHouseholdCount = householdCount(phaseState.families, activeHlb);
+  const hlbRegistry = useMemo(
+    () => buildHlbRegistry({
+      projects,
+      assignedProjects,
+      liveSessions,
+      selections: hlbSelections,
+    }),
+    [projects, assignedProjects, liveSessions, hlbSelections],
+  );
+
+  const activeHlb = normalizeHlb(selectedHlb) || '0042';
+  const entitlement = getEntitlement(phaseState, activeHlb, plan);
+  const sharedTrialLimit = accountTrialLimit(plan);
+  const sharedTrialUsed = accountTrialUsed(phaseState);
+  const sharedTrialLeft = accountTrialRemaining(phaseState, plan);
+  const activeHlbFreeLeft = hlbAccountTrialRemaining(phaseState, activeHlb, plan);
+  const priceLabel = formatInrFromPaise(plan.pricePaise);
+  const consentGiven = isActiveConsent(phaseState.consents[activeHlb]);
   const memberCount = phaseState.families
-    .filter(family => family.hlb === activeHlb && !family.isSample)
+    .filter(family => normalizeHlb(family.hlb) === activeHlb && !family.isSample)
     .reduce((total, family) => total + family.members.length, 0);
-  const displayName = userProfile?.full_name || user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'there';
+  const displayName = userProfile?.full_name || user?.user_metadata?.full_name || user?.email?.split('@')[0] || '';
+  const firstName = displayName.split(/[\s@]/)[0] || '';
+  const signInHref = typeof window !== 'undefined'
+    ? `/sign-in?returnTo=${encodeURIComponent(window.location.pathname + window.location.search)}`
+    : '/sign-in?returnTo=%2Fapp';
+
+  // ── Vault opens automatically for the signed-in user on this device ──────────
+  const applyUnlocked = (session: UnlockedVaultSession, state: PhaseTwoState, notice = '') => {
+    const normalised = normalisePhaseTwoState(state);
+    const { state: pruned } = purgeExpiredFamilies(normalised, session.retentionDays);
+    vaultSessionRef.current = session;
+    setVaultRetentionDays(session.retentionDays);
+    setHasBackupPassphrase(sessionHasBackupPassphrase(session));
+    setHasRecoveryKey(sessionHasRecoveryKey(session));
+    // Keep any server entitlements already fetched into memory.
+    setPhaseState(prev => ({ ...pruned, entitlements: { ...pruned.entitlements, ...prev.entitlements } }));
+    setVaultStatus('unlocked');
+    if (notice) setVaultNotice(notice);
+    return pruned;
+  };
+
+  const autoOpenVault = async (userId: string): Promise<boolean> => {
+    const opened = await openVaultWithDeviceKey(userId);
+    if (opened) {
+      applyUnlocked(opened.session, opened.state);
+      return true;
+    }
+    if (await hasEncryptedVault(userId)) {
+      // A vault from before automatic safeguards: asks for its password once,
+      // then it is bound to this device and opens by itself afterwards.
+      setVaultStatus('locked');
+      return false;
+    }
+    const remoteWrap = await fetchRemoteRecoveryWrap(userId);
+    if (remoteWrap) {
+      // A cloud backup exists for this account: restore it instead of starting empty.
+      setHasCloudVault(true);
+      setVaultStatus('uninitialized');
+      return false;
+    }
+    const legacyPlain = hasLegacyPlaintextState(userId);
+    const initial = legacyPlain ? loadLegacyPlaintextState(userId) : emptyPhaseTwoState();
+    const created = await createAutoVaultWithRecoveryKey(
+      userId,
+      initial,
+      DEFAULT_PHASE_TWO_POLICY_GATE.defaultRetentionDays,
+      policyGate.sensitiveIdRetentionAuthorized,
+    );
+    if (legacyPlain) {
+      clearPhaseTwoState(userId);
+      setHasLegacyPlaintext(false);
+    }
+    const unlocked = applyUnlocked(created.session, created.state);
+    // Automatically create the user's encrypted cloud backup bucket on first login.
+    void safePushVault(userId, created.session, unlocked, policyGate.sensitiveIdRetentionAuthorized).then(res => {
+      if (res.ok && res.syncedAt) {
+        setHasCloudVault(true);
+        setLastCloudSyncAt(res.syncedAt);
+      }
+    });
+    // Show the secret recovery code ONCE so the user can save it safely.
+    setGeneratedRecoveryKey(created.recoveryKey);
+    setVaultOpen(true);
+    return true;
+  };
 
   useEffect(() => {
-    setPhaseState(loadPhaseTwoState(user?.id));
+    let cancelled = false;
+    vaultSessionRef.current = null;
+    pendingOpenRef.current = null;
+    setPhaseState(emptyPhaseTwoState());
     setWorkspaceOpen(false);
-    setConsentOpen(false);
+    setVaultError('');
+    setVaultNotice('');
+    setGeneratedRecoveryKey('');
+    setLastCloudSyncAt(null);
+    setHasCloudVault(false);
+    setAddedHlbs(loadAddedHlbs(user?.id));
+    setHasLegacyPlaintext(hasLegacyPlaintextState(user?.id));
+    if (!user?.id) {
+      setVaultStatus('locked');
+      return;
+    }
+    setVaultStatus('checking');
+    autoOpenVault(user.id)
+      .then(opened => {
+        if (cancelled || !opened) return;
+        const pending = pendingOpenRef.current;
+        if (pending) {
+          pendingOpenRef.current = null;
+          openFamiliesNow(pending.hlb);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setVaultStatus('uninitialized');
+      });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
+
+  useEffect(() => {
+    idbStore.getSessionsForUser(user?.id)
+      .then(sessions => setLiveSessions(sessions.sort((a, b) => b.startTime - a.startTime)))
+      .catch(() => {});
+  }, [user?.id]);
+
+  useEffect(() => {
+    setHlbSelections(loadLocalHlbSelections(user?.id));
+    if (!user?.id) return;
+    let cancelled = false;
+    fetchUserHlbSelections(user.id).then(merged => {
+      if (!cancelled) setHlbSelections(merged);
+    });
+    return () => { cancelled = true; };
   }, [user?.id]);
 
   useEffect(() => {
     if (!user?.id) {
+      setProjects([]);
+      setAssignedProjects([]);
       setLoadingProjects(false);
       return;
     }
     let cancelled = false;
     setLoadingProjects(true);
-    supabase.from('projects').select('*').eq('user_id', user.id).order('updated_at', { ascending: false }).then(({ data, error }) => {
+    Promise.all([
+      supabase.from('projects').select('*').eq('user_id', user.id).order('updated_at', { ascending: false }),
+      supabase.from('project_assignments').select('project_id').eq('user_id', user.id),
+    ]).then(async ([ownResult, assignmentsResult]) => {
       if (cancelled) return;
-      if (error) setProjectError(error.message || 'Phase 1 maps could not be loaded.');
-      else {
-        setProjects((data || []).filter((project: DashboardProject) => !project.data?.deletedUI));
+      if (ownResult.error) {
+        setProjectError('Your maps could not be loaded. Check the internet and try again.');
+      } else {
+        setProjects((ownResult.data || []).filter((project: DashboardProject) => !project.data?.deletedUI));
         setProjectError('');
       }
-      setLoadingProjects(false);
+
+      const assignedIds = (assignmentsResult.data || []).map((a: any) => a.project_id);
+      if (assignedIds.length) {
+        const { data: sharedData } = await supabase
+          .from('projects')
+          .select('*')
+          .in('id', assignedIds)
+          .order('updated_at', { ascending: false });
+        if (!cancelled) {
+          setAssignedProjects((sharedData || []).filter((project: DashboardProject) => !project.data?.deletedUI));
+        }
+      } else if (!cancelled) {
+        setAssignedProjects([]);
+      }
+      if (!cancelled) setLoadingProjects(false);
+    }).catch(() => {
+      if (!cancelled) setLoadingProjects(false);
     });
     return () => { cancelled = true; };
   }, [user?.id]);
 
-  useEffect(() => {
-    setHlbInput(activeHlb);
-  }, [activeHlb]);
-
-  const hlbOptions = useMemo(() => {
-    const options = new Map<string, { hlb: string; name: string; location: string; project?: DashboardProject; hasRecords: boolean }>();
-    projects.forEach(project => {
-      const hlb = String(project.data?.hlbNumber || '').trim();
-      if (!hlb) return;
-      options.set(hlb, {
-        hlb,
-        name: project.name || `HLB ${hlb}`,
-        location: [project.data?.district, project.data?.state].filter(Boolean).join(', '),
-        project,
-        hasRecords: phaseState.families.some(family => family.hlb === hlb),
-      });
+  const handleKeepHlbGroup = async (group: HlbGroup, candidate?: HlbCandidate) => {
+    const chosen = candidate || group.canonical;
+    const updated = await persistUserHlbSelection(user?.id, hlbSelections, {
+      hlbKey: group.groupKey,
+      status: 'active',
+      canonicalSourceId: chosen.sourceId,
+      canonicalMode: chosen.mode,
+      updatedAt: new Date().toISOString(),
     });
-    phaseState.families.forEach(family => {
-      if (!options.has(family.hlb)) options.set(family.hlb, { hlb: family.hlb, name: `HLB ${family.hlb}`, location: 'Phase 2 records', hasRecords: true });
-    });
-    if (!options.has(activeHlb)) options.set(activeHlb, { hlb: activeHlb, name: `HLB ${activeHlb}`, location: 'Selected workspace', hasRecords: familiesForHlb.length > 0 });
-    return Array.from(options.values());
-  }, [projects, phaseState.families, activeHlb, familiesForHlb.length]);
-
-  const sampleFamily = useMemo(() => createSampleFamily(activeHlb), [activeHlb]);
-  const sampleHead = familyHead(sampleFamily);
-
-  const commitState = (next: PhaseTwoState) => {
-    setPhaseState(next);
-    persistPhaseTwoState(next, user?.id);
+    setHlbSelections(updated);
   };
 
-  // A paid pack can be restored on another device after the server verifies it.
+  const handleSetHlbGroupStatus = async (group: HlbGroup, status: HlbSelectionStatus) => {
+    const updated = await persistUserHlbSelection(user?.id, hlbSelections, {
+      hlbKey: group.groupKey,
+      status,
+      canonicalSourceId: status === 'active' ? group.canonical.sourceId : null,
+      canonicalMode: status === 'active' ? group.canonical.mode : null,
+      updatedAt: new Date().toISOString(),
+    });
+    setHlbSelections(updated);
+  };
+
+  const persistToVault = (next: PhaseTwoState) => {
+    const session = vaultSessionRef.current;
+    if (!session) return;
+    void saveEncryptedVaultState(session, next, policyGate.sensitiveIdRetentionAuthorized)
+      .then(saved => {
+        vaultSessionRef.current = saved.session;
+      })
+      .catch(err => {
+        console.warn('Encrypted vault save failed', err);
+      });
+  };
+
+  const commitState = (next: PhaseTwoState) => {
+    const sanitized = sanitizeStateForStorage(next, policyGate.sensitiveIdRetentionAuthorized);
+    setPhaseState(sanitized);
+    persistToVault(sanitized);
+  };
+
+  const updateState = (updater: (prev: PhaseTwoState) => PhaseTwoState) => {
+    setPhaseState(prev => {
+      const sanitized = sanitizeStateForStorage(updater(prev), policyGate.sensitiveIdRetentionAuthorized);
+      persistToVault(sanitized);
+      return sanitized;
+    });
+  };
+
+  /** Pushes the encrypted vault to the cloud, refusing to overwrite a different cloud vault. */
+  const safePushVault = async (
+    userId: string,
+    session: UnlockedVaultSession,
+    state: PhaseTwoState,
+    allowSensitiveIdRetention: boolean,
+  ): Promise<{ ok: boolean; syncedAt?: string; error?: string }> => {
+    if (!sessionHasRecoveryKey(session) && !sessionHasBackupPassphrase(session)) {
+      return { ok: false, error: 'Create your secret code first.' };
+    }
+    const remoteWrap = await fetchRemoteRecoveryWrap(userId);
+    if (remoteWrap && remoteWrap !== session.recoveryWrappedDekB64) {
+      return {
+        ok: false,
+        error: 'A different cloud backup already exists for this account. Restore it from Backup & privacy before syncing from this phone.',
+      };
+    }
+    return pushZeroKnowledgeVault(userId, session, state, allowSensitiveIdRetention);
+  };
+
+  // Server pricing and policy gates (real scans & full ID retention stay OFF until approved).
+  useEffect(() => {
+    let cancelled = false;
+    supabase
+      .from('phase2_plans')
+      .select('*')
+      .eq('plan_code', 'pack_100')
+      .eq('is_active', true)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (!cancelled && data) setPlan(planFromServer(data, PHASE_TWO_PLAN));
+      });
+    supabase
+      .from('phase2_policy_gates')
+      .select('*')
+      .eq('scope', 'global')
+      .maybeSingle()
+      .then(({ data }) => {
+        if (!cancelled && data) {
+          const gate = policyGateFromServer(data, DEFAULT_PHASE_TWO_POLICY_GATE);
+          setPolicyGate(gate);
+          setVaultRetentionDays(prev => prev || gate.defaultRetentionDays);
+        }
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  // Sync every HLB entitlement for this account (free trials, paid packs, the
+  // server-side 3-HLB free-trial cap, and credits used on another device).
   useEffect(() => {
     if (!user?.id) return;
     let cancelled = false;
-    supabase.from('phase2_entitlements').select('*').eq('user_id', user.id).eq('hlb', activeHlb).maybeSingle().then(({ data }) => {
-      if (cancelled || !data?.paid || phaseState.entitlements[activeHlb]?.paid) return;
-      const nextEntitlement = entitlementFromServer(data, getEntitlement(phaseState, activeHlb));
-      commitState({
-        ...phaseState,
-        entitlements: { ...phaseState.entitlements, [activeHlb]: nextEntitlement },
+    supabase
+      .from('phase2_entitlements')
+      .select('*')
+      .eq('user_id', user.id)
+      .then(({ data }) => {
+        if (cancelled || !Array.isArray(data) || data.length === 0) return;
+        updateState(prev => {
+          const entitlements = { ...prev.entitlements };
+          for (const row of data) {
+            const hlb = normalizeHlb(row.hlb);
+            if (!hlb) continue;
+            entitlements[hlb] = entitlementFromServer(row, getEntitlement(prev, hlb, plan));
+          }
+          return { ...prev, entitlements };
+        });
       });
-    });
     return () => { cancelled = true; };
-  }, [user?.id, activeHlb]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, plan, vaultStatus === 'unlocked']);
 
-  // Cashfree returns here only after checkout. Verify with the server before
-  // granting anything; a hand-edited success query string has no effect.
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('payment') !== 'success' || params.get('kind') !== 'phase2') return;
-    const entitlementId = params.get('entitlement_id');
-    const paymentHlb = params.get('hlb');
+  const verifyPaymentOrder = async (params: { orderId?: string | null; entitlementId?: string | null; hlb?: string | null; clearUrl?: boolean }) => {
     if (!user?.id) {
       setPaymentMessage('Please sign in to verify this payment. No scan credits have been added.');
+      return;
+    }
+    setVerifyingPayment(true);
+    setPaymentMessage('Verifying your payment with Cashfree…');
+    try {
+      const { data, error } = await supabase.functions.invoke('verify-phase2-payment', {
+        body: {
+          orderId: params.orderId || undefined,
+          entitlementId: params.entitlementId || undefined,
+          hlb: params.hlb || undefined,
+        },
+      });
+      if (error) throw new Error(error.message);
+
+      if (data?.paid) {
+        const verifiedHlb = normalizeHlb(data.entitlement?.hlb || params.hlb || activeHlb) || activeHlb;
+        updateState(prev => {
+          const nextEntitlement = entitlementFromServer(data.entitlement, getEntitlement(prev, verifiedHlb, plan));
+          return {
+            ...prev,
+            entitlements: { ...prev.entitlements, [verifiedHlb]: nextEntitlement },
+          };
+        });
+        setSelectedHlb(verifiedHlb);
+        setPendingOrderId(null);
+        writePendingOrderId(null);
+        const granted = typeof data.householdsGranted === 'number' ? data.householdsGranted : plan.householdScans;
+        setPaymentMessage(`Payment confirmed · ${granted} household scans are ready for HLB ${verifiedHlb}.`);
+        if (params.clearUrl) window.history.replaceState({}, document.title, window.location.pathname);
+        return;
+      }
+
+      const returnedOrderId = data?.orderId || params.orderId || null;
+      if (data?.retryable) {
+        if (returnedOrderId) {
+          setPendingOrderId(returnedOrderId);
+          writePendingOrderId(returnedOrderId);
+        }
+        setPaymentMessage('Payment is still pending confirmation from Cashfree. Wait a few seconds and tap "Retry payment verification".');
+        if (params.clearUrl && returnedOrderId) {
+          window.history.replaceState({}, document.title, window.location.pathname);
+        }
+        return;
+      }
+
+      setPendingOrderId(null);
+      writePendingOrderId(null);
+      setPaymentMessage(data?.error || `Payment was not completed (${data?.reason || 'unconfirmed'}). No credits were added.`);
+      if (params.clearUrl) window.history.replaceState({}, document.title, window.location.pathname);
+    } catch (caught) {
+      const fallbackOrderId = params.orderId || pendingOrderId;
+      if (fallbackOrderId) {
+        setPendingOrderId(fallbackOrderId);
+        writePendingOrderId(fallbackOrderId);
+      }
+      setPaymentMessage(caught instanceof Error ? caught.message : 'Payment could not be verified right now. Tap "Retry payment verification" to check again.');
+    } finally {
+      setVerifyingPayment(false);
+    }
+  };
+
+  // Cashfree returns here after checkout. Verify with the server before
+  // granting anything; a hand-edited query string has no effect.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const paymentFlag = params.get('payment');
+    if ((paymentFlag !== 'return' && paymentFlag !== 'success') || params.get('kind') !== 'phase2') return;
+    const orderId = params.get('order_id');
+    const entitlementId = params.get('entitlement_id');
+    const paymentHlb = normalizeHlb(params.get('hlb'));
+    if (!user?.id) {
+      setPaymentMessage('Please sign in to verify this payment. Your return URL will be preserved so credits unlock right after sign-in.');
       return;
     }
     if (paymentCheckStarted.current) return;
     paymentCheckStarted.current = true;
     if (paymentHlb) setSelectedHlb(paymentHlb);
-    const verify = async () => {
-      setPaymentMessage('Verifying your payment with the payment provider…');
-      try {
-        const { data, error } = await supabase.functions.invoke('verify-phase2-payment', {
-          body: { entitlementId, hlb: paymentHlb },
-        });
-        if (error) throw new Error(error.message);
-        if (!data?.paid) throw new Error(data?.error || 'Payment is not confirmed yet. Please contact support if you completed it.');
-        const verifiedHlb = data.entitlement?.hlb || paymentHlb || activeHlb;
-        const nextEntitlement = entitlementFromServer(data.entitlement, getEntitlement(phaseState, verifiedHlb));
-        commitState({
-          ...phaseState,
-          entitlements: { ...phaseState.entitlements, [verifiedHlb]: nextEntitlement },
-        });
-        setSelectedHlb(verifiedHlb);
-        setPaymentMessage('Payment confirmed · 100 household scans are ready for this HLB.');
-      } catch (caught) {
-        setPaymentMessage(caught instanceof Error ? caught.message : 'Payment could not be verified. No credits were added.');
-      } finally {
-        window.history.replaceState({}, document.title, window.location.pathname);
-      }
-    };
-    void verify();
+    void verifyPaymentOrder({ orderId, entitlementId, hlb: paymentHlb || undefined, clearUrl: true });
   }, [user?.id]);
 
-  const openSample = (baseState = phaseState) => {
-    const existing = baseState.families.find(family => family.hlb === activeHlb && family.isSample);
-    const sample = existing || sampleFamily;
-    const next: PhaseTwoState = {
-      ...baseState,
-      families: existing ? baseState.families : [sample, ...baseState.families],
-      entitlements: {
-        ...baseState.entitlements,
-        // Opening a fictional preview is free; only saving it as a real
-        // household allocates a free household or a paid scan.
-        [activeHlb]: getEntitlement(baseState, activeHlb),
-      },
-    };
-    commitState(next);
-    setWorkspaceOpen(true);
-    setPendingAction(null);
+  // ── Consent from sign-in is applied to each HLB automatically ───────────────
+  const withAutoConsent = (base: PhaseTwoState, hlb: string): PhaseTwoState => {
+    if (isActiveConsent(base.consents[hlb])) return base;
+    const record = createConsentRecord(hlb, vaultRetentionDays, AUTO_CONSENT_ACKS, true);
+    if (user?.id) {
+      void supabase.from('phase2_consents').upsert(
+        {
+          user_id: user.id,
+          hlb,
+          consent_version: record.version,
+          policy_version: record.policyVersion,
+          retention_days: record.retentionDays,
+          acknowledgements: record.acknowledgements,
+          respondent_consent_confirmed: record.respondentConsentConfirmed,
+          granted_at: record.givenAt,
+          revoked_at: null,
+        },
+        { onConflict: 'user_id,hlb' },
+      );
+    }
+    return { ...base, consents: { ...base.consents, [hlb]: record } };
   };
 
-  const beginPhaseTwo = (action: PendingAction = 'workspace') => {
-    setPendingAction(action);
-    setPaymentMessage('');
-    if (!consentGiven) {
-      setConsentOpen(true);
+  function openFamiliesNow(hlb: string, baseState?: PhaseTwoState) {
+    setSelectedHlb(hlb);
+    syncHlbQueryParam(hlb);
+    if (baseState) {
+      commitState(withAutoConsent(baseState, hlb));
+    } else {
+      setPhaseState(prev => {
+        const next = sanitizeStateForStorage(withAutoConsent(prev, hlb), policyGate.sensitiveIdRetentionAuthorized);
+        persistToVault(next);
+        return next;
+      });
+    }
+    setWorkspaceOpen(true);
+  }
+
+  const openFamilies = (rawHlb: string) => {
+    if (!user?.id) {
+      navigate(signInHref);
       return;
     }
-    if (action === 'sample') openSample();
-    else setWorkspaceOpen(true);
+    const hlb = normalizeHlb(rawHlb);
+    setSelectedHlb(hlb);
+    setPaymentMessage('');
+    if (vaultStatus === 'unlocked' && vaultSessionRef.current) {
+      openFamiliesNow(hlb);
+      return;
+    }
+    pendingOpenRef.current = { hlb };
+    if (vaultStatus === 'checking') return; // opens as soon as the vault is ready
+    setVaultError('');
+    setVaultOpen(true);
   };
 
-  const grantConsent = () => {
+  const continueAfterVaultUnlock = (unlockedState: PhaseTwoState) => {
+    setVaultOpen(false);
+    const pending = pendingOpenRef.current;
+    pendingOpenRef.current = null;
+    if (pending) openFamiliesNow(pending.hlb, unlockedState);
+  };
+
+  const handleCreateVault = async (passphrase: string, retentionDays: number) => {
+    setVaultBusy(true);
+    setVaultError('');
+    setVaultNotice('');
+    try {
+      const legacyState = hasLegacyPlaintextState(user?.id)
+        ? loadLegacyPlaintextState(user?.id)
+        : emptyPhaseTwoState();
+      // Merge any server entitlement already synced into memory before vault creation.
+      const mergedInitial: PhaseTwoState = {
+        families: legacyState.families,
+        entitlements: { ...legacyState.entitlements, ...phaseState.entitlements },
+        consents: { ...legacyState.consents, ...phaseState.consents },
+      };
+      const { session, state: savedState, recoveryKey } = await createEncryptedVault(
+        user?.id,
+        passphrase,
+        mergedInitial,
+        retentionDays,
+        policyGate.sensitiveIdRetentionAuthorized,
+      );
+      if (hasLegacyPlaintextState(user?.id)) {
+        clearPhaseTwoState(user?.id);
+        setHasLegacyPlaintext(false);
+      }
+      vaultSessionRef.current = session;
+      setHasBackupPassphrase(sessionHasBackupPassphrase(session));
+      setHasRecoveryKey(sessionHasRecoveryKey(session));
+      setVaultRetentionDays(session.retentionDays);
+      setPhaseState(savedState);
+      setVaultStatus('unlocked');
+      setGeneratedRecoveryKey(recoveryKey);
+      setVaultNotice('Zero-knowledge AES-256-GCM vault created. Save your Recovery Key offline before continuing.');
+      if (user?.id) {
+        void safePushVault(user.id, session, savedState, policyGate.sensitiveIdRetentionAuthorized).then(res => {
+          if (res.ok && res.syncedAt) {
+            setHasCloudVault(true);
+            setLastCloudSyncAt(res.syncedAt);
+          }
+        });
+      }
+    } catch (caught) {
+      setVaultError(caught instanceof Error ? caught.message : 'Could not create encrypted vault.');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleAcknowledgeRecoveryKey = () => {
+    setGeneratedRecoveryKey('');
+    continueAfterVaultUnlock(phaseState);
+  };
+
+  const handleRecoverVault = async (recoveryKey: string, newPassphrase: string) => {
+    setVaultBusy(true);
+    setVaultError('');
+    setVaultNotice('');
+    try {
+      const { session, state: rawDecrypted } = await unlockVaultWithRecoveryKey(user?.id, recoveryKey, newPassphrase);
+      const normalised = normalisePhaseTwoState(rawDecrypted);
+      const merged: PhaseTwoState = {
+        ...normalised,
+        entitlements: { ...normalised.entitlements, ...phaseState.entitlements },
+      };
+      const { state: pruned } = purgeExpiredFamilies(merged, session.retentionDays);
+      vaultSessionRef.current = session;
+      setHasBackupPassphrase(sessionHasBackupPassphrase(session));
+      setHasRecoveryKey(sessionHasRecoveryKey(session));
+      setVaultRetentionDays(session.retentionDays);
+      setPhaseState(pruned);
+      setVaultStatus('unlocked');
+      setVaultNotice('Vault recovered with Recovery Key and re-wrapped under your new passphrase.');
+      if (user?.id) {
+        void safePushVault(user.id, session, pruned, policyGate.sensitiveIdRetentionAuthorized).then(res => {
+          if (res.ok && res.syncedAt) {
+            setHasCloudVault(true);
+            setLastCloudSyncAt(res.syncedAt);
+          }
+        });
+      }
+      continueAfterVaultUnlock(pruned);
+    } catch (caught) {
+      setVaultError(caught instanceof Error ? caught.message : 'Could not recover vault.');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleRotatePassphrase = async (currentPassphrase: string, newPassphrase: string) => {
+    setVaultBusy(true);
+    setVaultError('');
+    setVaultNotice('');
+    try {
+      const { session, recoveryKey } = await rotateVaultPassphrase(user?.id, currentPassphrase, newPassphrase);
+      vaultSessionRef.current = session;
+      setHasBackupPassphrase(sessionHasBackupPassphrase(session));
+      if (recoveryKey) {
+        setGeneratedRecoveryKey(recoveryKey);
+      }
+      setVaultNotice('Vault passphrase rotated with a fresh salt and wrapped DEK.');
+      if (user?.id) {
+        const res = await safePushVault(user.id, session, phaseState, policyGate.sensitiveIdRetentionAuthorized);
+        if (res.ok && res.syncedAt) {
+          setHasCloudVault(true);
+          setLastCloudSyncAt(res.syncedAt);
+        }
+      }
+    } catch (caught) {
+      setVaultError(caught instanceof Error ? caught.message : 'Could not rotate vault passphrase.');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleSyncToCloud = async () => {
+    const session = vaultSessionRef.current;
+    if (!session || !user?.id) return;
+    setVaultBusy(true);
+    setVaultError('');
+    setVaultNotice('');
+    try {
+      const res = await safePushVault(user.id, session, phaseState, policyGate.sensitiveIdRetentionAuthorized);
+      if (!res.ok) {
+        setVaultError(res.error || 'Could not sync encrypted ciphertext.');
+      } else {
+        setHasCloudVault(true);
+        setLastCloudSyncAt(res.syncedAt || new Date().toISOString());
+        setVaultNotice('Encrypted AES-256-GCM ciphertext synced to cloud. Zero plaintext left your device.');
+      }
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handlePullFromCloud = async (
+    credentials: { mode: 'passphrase'; passphrase: string } | { mode: 'recovery'; recoveryKey: string; newPassphrase: string },
+  ) => {
+    if (!user?.id) return;
+    setVaultBusy(true);
+    setVaultError('');
+    setVaultNotice('');
+    try {
+      const { session, state: rawDecrypted } = await pullZeroKnowledgeVault(user.id, credentials);
+      const normalised = normalisePhaseTwoState(rawDecrypted);
+      const merged: PhaseTwoState = {
+        ...normalised,
+        entitlements: { ...normalised.entitlements, ...phaseState.entitlements },
+      };
+      const { state: pruned } = purgeExpiredFamilies(merged, session.retentionDays);
+      vaultSessionRef.current = session;
+      setHasBackupPassphrase(sessionHasBackupPassphrase(session));
+      setHasRecoveryKey(sessionHasRecoveryKey(session));
+      setVaultRetentionDays(session.retentionDays);
+      setPhaseState(pruned);
+      setVaultStatus('unlocked');
+      setLastCloudSyncAt(new Date().toISOString());
+      setVaultNotice('Zero-knowledge cloud vault decrypted and saved locally on this device.');
+      continueAfterVaultUnlock(pruned);
+    } catch (caught) {
+      setVaultError(caught instanceof Error ? caught.message : 'Could not restore cloud vault.');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleRestoreBackupFile = async (file: File, passphrase: string) => {
+    const session = vaultSessionRef.current;
+    if (!session) return;
+    setVaultBusy(true);
+    setVaultError('');
+    setVaultNotice('');
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const restored = await restoreEncryptedHlbBackupBytes(
+        bytes,
+        passphrase,
+        user?.id,
+        policyGate.sensitiveIdRetentionAuthorized,
+      );
+      const importedFamilies = restored.records;
+      const existingById = new Map(phaseState.families.map(f => [f.id, f]));
+      for (const fam of importedFamilies) {
+        if (fam?.id) existingById.set(fam.id, fam);
+      }
+      const merged: PhaseTwoState = {
+        families: Array.from(existingById.values()),
+        entitlements: phaseState.entitlements,
+        consents: { ...(restored.consents || {}), ...phaseState.consents },
+      };
+      const saved = await saveEncryptedVaultState(session, merged, policyGate.sensitiveIdRetentionAuthorized);
+      vaultSessionRef.current = saved.session;
+      setPhaseState(saved.state);
+      setVaultNotice(
+        `Restored ${importedFamilies.length} family record${importedFamilies.length === 1 ? '' : 's'} from encrypted ${restored.sourceFormat === 'zip' ? '.zip archive' : 'vault envelope'}.`,
+      );
+    } catch (caught) {
+      setVaultError(caught instanceof Error ? caught.message : 'Could not decrypt backup file.');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleUnlockVault = async (passphrase: string) => {
+    setVaultBusy(true);
+    setVaultError('');
+    setVaultNotice('');
+    try {
+      const { session, state: rawDecrypted } = await unlockEncryptedVault(user?.id, passphrase);
+      const normalised = normalisePhaseTwoState(rawDecrypted);
+      const merged: PhaseTwoState = {
+        ...normalised,
+        entitlements: { ...normalised.entitlements, ...phaseState.entitlements },
+      };
+      const { state: pruned, purgedCount } = purgeExpiredFamilies(merged, session.retentionDays);
+      vaultSessionRef.current = session;
+      setHasBackupPassphrase(sessionHasBackupPassphrase(session));
+      setHasRecoveryKey(sessionHasRecoveryKey(session));
+      setVaultRetentionDays(session.retentionDays);
+      setPhaseState(pruned);
+      setVaultStatus('unlocked');
+      if (purgedCount > 0) {
+        await saveEncryptedVaultState(session, pruned, policyGate.sensitiveIdRetentionAuthorized);
+        setVaultNotice(`Vault unlocked · ${purgedCount} expired draft${purgedCount === 1 ? '' : 's'} purged per retention policy.`);
+      } else {
+        setVaultNotice('Vault unlocked.');
+      }
+      continueAfterVaultUnlock(pruned);
+    } catch (caught) {
+      setVaultError(caught instanceof Error ? caught.message : 'Could not unlock vault.');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleLockVault = () => {
+    void terminateOcrWorkerPool();
+    vaultSessionRef.current = null;
+    setPhaseState(emptyPhaseTwoState());
+    setWorkspaceOpen(false);
+    setVaultStatus('locked');
+    setVaultNotice('Vault locked and decrypted records cleared from memory.');
+    setVaultOpen(false);
+  };
+
+  const handlePurgeExpired = async () => {
+    const session = vaultSessionRef.current;
+    if (!session) return;
+    setVaultBusy(true);
+    try {
+      const { state: pruned, purgedCount } = purgeExpiredFamilies(phaseState, session.retentionDays);
+      if (purgedCount > 0) {
+        const saved = await saveEncryptedVaultState(session, pruned, policyGate.sensitiveIdRetentionAuthorized);
+        vaultSessionRef.current = saved.session;
+        setPhaseState(saved.state);
+        setVaultNotice(`Purged ${purgedCount} draft${purgedCount === 1 ? '' : 's'} older than ${session.retentionDays} days.`);
+      } else {
+        setVaultNotice(`No drafts older than ${session.retentionDays} days found.`);
+      }
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleResetVault = async () => {
+    setVaultBusy(true);
+    setVaultError('');
+    try {
+      await deleteEncryptedVault(user?.id);
+      clearPhaseTwoState(user?.id);
+      vaultSessionRef.current = null;
+      setHasLegacyPlaintext(false);
+      setPhaseState(emptyPhaseTwoState());
+      setWorkspaceOpen(false);
+      setHasBackupPassphrase(false);
+      setHasRecoveryKey(false);
+      setVaultStatus('checking');
+      if (user?.id) await autoOpenVault(user.id);
+      setVaultNotice('Records on this phone were erased. A fresh encrypted store is ready.');
+    } catch (caught) {
+      setVaultError(caught instanceof Error ? caught.message : 'Could not wipe local vault.');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleAddBackupPassphrase = async (passphrase: string) => {
+    const session = vaultSessionRef.current;
+    if (!session) return;
+    setVaultBusy(true);
+    setVaultError('');
+    setVaultNotice('');
+    try {
+      if (user?.id) {
+        const remoteWrap = await fetchRemoteRecoveryWrap(user.id);
+        if (remoteWrap && remoteWrap !== session.recoveryWrappedDekB64) {
+          throw new Error('A cloud backup already exists for this account. Erase this phone\'s records and restore the cloud backup instead.');
+        }
+      }
+      const { session: next, recoveryKey } = await addBackupPassphrase(session, passphrase);
+      vaultSessionRef.current = next;
+      setHasBackupPassphrase(true);
+      setGeneratedRecoveryKey(recoveryKey);
+      setVaultNotice('Backup password saved.');
+      if (user?.id) {
+        const res = await safePushVault(user.id, next, phaseState, policyGate.sensitiveIdRetentionAuthorized);
+        if (res.ok && res.syncedAt) {
+          setHasCloudVault(true);
+          setLastCloudSyncAt(res.syncedAt);
+        }
+      }
+    } catch (caught) {
+      setVaultError(caught instanceof Error ? caught.message : 'Could not save the backup password.');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleRevokeConsent = async () => {
+    const existing = phaseState.consents[activeHlb];
+    if (!existing) return;
+    const revokedAt = new Date().toISOString();
     const next: PhaseTwoState = {
       ...phaseState,
       consents: {
         ...phaseState.consents,
-        [activeHlb]: { hlb: activeHlb, givenAt: new Date().toISOString(), version: 1 },
+        [activeHlb]: { ...existing, revokedAt },
       },
     };
     commitState(next);
-    setConsentOpen(false);
-    if (pendingAction === 'sample') openSample(next);
-    else setWorkspaceOpen(true);
-    setPendingAction(null);
-  };
-
-  const selectHlb = (hlb: string) => {
-    setSelectedHlb(hlb);
-    setHlbInput(hlb);
-    setHlbError('');
-    setWorkspaceOpen(false);
-  };
-
-  const useManualHlb = () => {
-    const value = hlbInput.trim().replace(/^hlb\s*/i, '').replace(/\s+/g, '');
-    if (!value) {
-      setHlbError('Enter the HLB number from your Phase 1 map.');
-      return;
+    if (user?.id) {
+      await supabase
+        .from('phase2_consents')
+        .update({ revoked_at: revokedAt })
+        .eq('user_id', user.id)
+        .eq('hlb', activeHlb);
     }
-    setSelectedHlb(value);
-    setHlbInput(value);
-    setHlbError('');
-    setPendingAction('workspace');
-    if (phaseState.consents[value]) setWorkspaceOpen(true);
-    else setConsentOpen(true);
+    setWorkspaceOpen(false);
+    setVaultNotice(`Consent revoked for HLB ${activeHlb}. Re-confirm consent before opening this HLB again.`);
+  };
+
+  const syncHlbQueryParam = (hlb: string) => {
+    if (typeof window === 'undefined') return;
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('hlb', hlb);
+      window.history.replaceState({}, '', url.pathname + url.search);
+    } catch {
+      // ignore history errors
+    }
   };
 
   const saveFamily = (family: FamilyRecord, isNew: boolean): { ok: boolean; error?: string; method?: 'trial' | 'paid'; family?: FamilyRecord } => {
-    if ((isNew || family.isSample) && family.members.length > PHASE_TWO_PLAN.membersPerHousehold) {
-      return { ok: false, error: `A household can contain up to ${PHASE_TWO_PLAN.membersPerHousehold} members. Remove a member before saving this household.` };
+    if (vaultStatus !== 'unlocked' || !vaultSessionRef.current) {
+      return { ok: false, error: 'Unlock your encrypted vault before saving household records.' };
+    }
+    const familyHlb = normalizeHlb(family.hlb) || activeHlb;
+    if (family.members.length > plan.membersPerHousehold) {
+      return { ok: false, error: `A household can contain up to ${plan.membersPerHousehold} people. Remove extra people before saving.` };
     }
     const existing = phaseState.families.find(item => item.id === family.id);
-    const currentEntitlement = getEntitlement(phaseState, family.hlb);
+    const currentEntitlement = getEntitlement(phaseState, familyHlb, plan);
     // Editing the fictional preview only updates the preview. Conversion to a
     // real household happens through the explicit conversion action below.
     const sampleEdit = Boolean(existing?.isSample && family.isSample);
     const allocating = !sampleEdit && (isNew || Boolean(family.isSample)) && (!existing || Boolean(existing.isSample));
-    const allocation = allocating ? allocateHousehold(currentEntitlement) : null;
+    const allocation = allocating ? allocateHouseholdForAccount(phaseState, familyHlb, plan) : null;
     if (allocating && !allocation) {
-      return { ok: false, error: 'The 10 free households and paid household scans for this HLB are used up. Choose the ₹299 scan pack to continue.' };
+      return { ok: false, error: `Your ${sharedTrialLimit} free households across all ${MAX_HLBS_PER_ACCOUNT} HLBs and paid credits for HLB ${familyHlb} are used up. Buy the ${priceLabel} pack to continue.` };
     }
-    const normalized: FamilyRecord = family.isSample && !sampleEdit ? {
-      ...family,
-      isSample: false,
-      name: family.name.replace(' · sample', ''),
-      audit: [...family.audit, { id: `audit_${Date.now()}`, action: 'reviewed', at: new Date().toISOString(), note: 'Fictional preview reviewed and copied into a real household draft' }],
-    } : family;
+    const normalized: FamilyRecord = sanitizeFamilyForStorage(
+      family.isSample && !sampleEdit ? {
+        ...family,
+        hlb: familyHlb,
+        isSample: false,
+        name: family.name.replace(' · sample', ''),
+        audit: [...family.audit, { id: `audit_${Date.now()}`, action: 'reviewed', at: new Date().toISOString(), note: 'Fictional preview reviewed and copied into a real household draft' }],
+      } : { ...family, hlb: familyHlb },
+      policyGate.sensitiveIdRetentionAuthorized,
+    );
     const nextEntitlement: HlbEntitlement = allocation ? allocation.entitlement : currentEntitlement;
     const nextFamilies = existing
       ? phaseState.families.map(item => item.id === family.id ? normalized : item)
@@ -300,75 +1109,337 @@ export default function PhaseTwoDashboard({
     commitState({
       ...phaseState,
       families: nextFamilies,
-      entitlements: { ...phaseState.entitlements, [family.hlb]: nextEntitlement },
+      entitlements: { ...phaseState.entitlements, [familyHlb]: nextEntitlement },
     });
+
+    // Sync credit consumption atomically on the server (idempotent by household ID,
+    // serialized across ALL HLBs on this account so two devices can't double-spend).
+    if (allocating && user?.id) {
+      void supabase
+        .rpc('consume_phase2_household_credit', {
+          p_hlb: familyHlb,
+          p_household_client_id: normalized.id,
+        })
+        .then(({ data }) => {
+          if (!data) return;
+          if (data.ok === false && data.error === 'credits_exhausted') {
+            // Another device already spent the last credit — roll back cleanly.
+            updateState(prev => ({
+              ...prev,
+              families: existing
+                ? prev.families.map(item => item.id === normalized.id ? existing : item)
+                : prev.families.filter(item => item.id !== normalized.id),
+              entitlements: data.entitlement
+                ? {
+                  ...prev.entitlements,
+                  [familyHlb]: entitlementFromServer(data.entitlement, getEntitlement(prev, familyHlb, plan)),
+                }
+                : prev.entitlements,
+            }));
+            setPaymentMessage(`Your ${sharedTrialLimit} free households across all ${MAX_HLBS_PER_ACCOUNT} HLBs are already used on another device. Buy the ${priceLabel} pack for HLB ${familyHlb} to continue.`);
+            setPlanOpen(true);
+            return;
+          }
+          if (data.entitlement) {
+            updateState(prev => ({
+              ...prev,
+              entitlements: {
+                ...prev.entitlements,
+                [familyHlb]: entitlementFromServer(data.entitlement, getEntitlement(prev, familyHlb, plan)),
+              },
+            }));
+          }
+        });
+    }
+
     return { ok: true, method: allocation?.method, family: normalized };
   };
 
   const startTrial = () => {
-    const current = getEntitlement(phaseState, activeHlb);
-    commitState({
-      ...phaseState,
-      entitlements: {
-        ...phaseState.entitlements,
-        [activeHlb]: { ...current, trialLimit: PHASE_TWO_PLAN.trialHouseholdsPerHlb, updatedAt: new Date().toISOString() },
-      },
-    });
     setPlanOpen(false);
     setPaymentMessage('');
-    beginPhaseTwo('workspace');
+    openFamilies(activeHlb);
   };
 
   const handlePay = async () => {
     if (!user?.id) {
-      setPaymentMessage('Please sign in before continuing to payment. Your trial is still available.');
+      navigate(signInHref);
       return;
     }
-    setPaymentMessage('Opening secure checkout…');
+    if (paying) return;
+    setPaying(true);
+    setPaymentMessage('Opening secure Cashfree sandbox checkout…');
     try {
       const { data, error } = await supabase.functions.invoke('create-phase2-payment', {
-        body: { hlb: activeHlb, entitlementId: entitlement.id },
+        body: { hlb: activeHlb, entitlementId: entitlement.id, planCode: plan.planCode },
       });
       if (error) throw new Error(error.message);
       if (!data?.paymentSessionId) throw new Error(data?.error || 'The payment provider did not return a checkout session.');
+      if (data.orderId) {
+        setPendingOrderId(data.orderId);
+        writePendingOrderId(data.orderId);
+      }
       const { load } = await import('@cashfreepayments/cashfree-js');
       const cashfree = await load({ mode: data.cashfreeMode === 'production' ? 'production' : 'sandbox' });
       if (!cashfree) throw new Error('Secure checkout could not be loaded. Please try again.');
       await cashfree.checkout({ paymentSessionId: data.paymentSessionId, redirectTarget: '_self' });
     } catch (caught) {
       setPaymentMessage(caught instanceof Error ? caught.message : 'Checkout could not be started. No payment was taken; your trial is still available.');
+    } finally {
+      setPaying(false);
     }
   };
 
-  const goToSection = (section: Section) => {
-    setActiveSection(section);
-    if (section === 'scan') {
-      beginPhaseTwo('workspace');
+  // ── HLB list: one row per HLB code, across maps, field surveys & families ────
+  const phaseTwoHlbs = useMemo(() => {
+    const keys = new Set<string>();
+    phaseState.families.forEach(family => { if (!family.isSample) keys.add(normalizeHlb(family.hlb)); });
+    Object.entries(phaseState.entitlements).forEach(([hlb, ent]) => {
+      if ((ent.trialUsed || 0) > 0 || ent.paid || ent.paidCredits > 0) keys.add(normalizeHlb(hlb));
+    });
+    return Array.from(keys).filter(Boolean);
+  }, [phaseState.families, phaseState.entitlements]);
+
+  const ownedKeys = useMemo(
+    () => ownedHlbKeys(hlbRegistry, [...phaseTwoHlbs, ...addedHlbs]),
+    [hlbRegistry, phaseTwoHlbs, addedHlbs],
+  );
+  const atHlbLimit = ownedKeys.length >= MAX_HLBS_PER_ACCOUNT;
+
+  const hlbRows = useMemo<HlbRow[]>(() => {
+    const rows = new Map<string, HlbRow>();
+    const rowFor = (hlb: string): HlbRow => {
+      const existing = rows.get(hlb);
+      if (existing) return existing;
+      const ent = getEntitlement(phaseState, hlb, plan);
+      const families = phaseState.families.filter(f => normalizeHlb(f.hlb) === hlb && !f.isSample);
+      const row: HlbRow = {
+        hlb,
+        title: '',
+        location: '',
+        mapLabel: 'No map yet',
+        mapDone: false,
+        hasMap: false,
+        isAssigned: false,
+        families: families.length,
+        freeLeft: hlbAccountTrialRemaining(phaseState, hlb, plan),
+        paidLeft: ent.paidCredits,
+        updatedAtMs: families.reduce((max, f) => Math.max(max, Date.parse(f.updatedAt) || 0), 0),
+      };
+      rows.set(hlb, row);
+      return row;
+    };
+    for (const group of hlbRegistry.allGroups) {
+      if (!group.isValidHlb || group.selectionStatus !== 'active') continue;
+      const row = rowFor(group.hlbKey);
+      const status = mapStatusFor(group.canonical);
+      row.group = group;
+      row.title = group.canonical.name && group.canonical.name !== `HLB ${group.hlbKey}` ? group.canonical.name : '';
+      row.location = group.canonical.location;
+      row.mapLabel = status.label;
+      row.mapDone = status.done;
+      row.hasMap = true;
+      row.isAssigned = group.candidates.every(candidate => candidate.isAssigned);
+      row.updatedAtMs = Math.max(row.updatedAtMs, group.canonical.updatedAtMs);
+    }
+    phaseTwoHlbs.forEach(hlb => rowFor(hlb));
+    addedHlbs.forEach(hlb => { if (isValidHlbCode(hlb)) rowFor(normalizeHlb(hlb)); });
+    return Array.from(rows.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.hlb.localeCompare(b.hlb));
+  }, [hlbRegistry, phaseState, plan, phaseTwoHlbs, addedHlbs]);
+
+  const visibleRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return hlbRows;
+    return hlbRows.filter(row =>
+      row.hlb.toLowerCase().includes(q.replace(/^hlb\s*/, '')) ||
+      row.title.toLowerCase().includes(q) ||
+      row.location.toLowerCase().includes(q),
+    );
+  }, [hlbRows, searchQuery]);
+
+  const draftsWithoutHlb = hlbRegistry.allGroups.filter(group => !group.isValidHlb && group.selectionStatus === 'active').length;
+
+  const submitAddHlb = () => {
+    const result = checkCanAddHlb(ownedKeys, addHlbInput);
+    if (!result.ok) {
+      setAddHlbError(result.reason);
       return;
     }
-    if (section === 'plan') {
-      setPlanOpen(true);
+    if (!result.isExisting) {
+      const next = [...addedHlbs, result.hlb];
+      setAddedHlbs(next);
+      saveAddedHlbs(user?.id, next);
+    }
+    setAddHlbOpen(false);
+    setAddHlbInput('');
+    setAddHlbError('');
+    setSelectedHlb(result.hlb);
+    setSearchQuery('');
+  };
+
+  const openProject = (project: RegistryProjectInput) => {
+    const data = { ...(project.data || {}), paymentStatus: project.payment_status, exportCount: project.export_count };
+    if (onLoadProject) onLoadProject(project.id, data);
+    else navigate(`/app?openProject=${encodeURIComponent(project.id)}`);
+  };
+
+  const startNewMap = (hlb: string, kind: 'draw' | 'block' | 'geopdf' | 'walk') => {
+    setMapChooserHlb(null);
+    if (kind === 'geopdf') {
+      setGeoPdfHlb(hlb);
       return;
     }
-    const id = section === 'hlbs' ? 'phase2-hlbs' : section === 'phase1' ? 'phase1-maps' : 'phase2-overview';
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (kind === 'walk') {
+      navigate('/live-dashboard');
+      return;
+    }
+    if (kind === 'block') {
+      if (onCanvasBlockMap) onCanvasBlockMap(hlb);
+      else navigate(`/app?newMapHlb=${encodeURIComponent(hlb)}&kind=block`);
+      return;
+    }
+    if (onNewProject) onNewProject({ hlbNumber: hlb });
+    else navigate(`/app?newMapHlb=${encodeURIComponent(hlb)}`);
   };
 
-  const openProject = (project: DashboardProject) => {
-    if (onLoadProject) onLoadProject(project.id, project.data || {});
-    else navigate('/app');
+  const openMap = (row: HlbRow) => {
+    const candidate = row.group?.canonical;
+    if (candidate?.project) {
+      openProject(candidate.project);
+      return;
+    }
+    if (candidate?.liveSession) {
+      navigate(`/live-session/${candidate.liveSession.session_id}`);
+      return;
+    }
+    if (!user?.id) {
+      navigate(signInHref);
+      return;
+    }
+    setMapChooserHlb(row.hlb);
   };
 
-  const createProject = () => {
-    if (onNewProject) onNewProject();
-    else navigate('/app');
+  const exportBackup = async () => {
+    const session = vaultSessionRef.current;
+    if (!session || !sessionHasBackupPassphrase(session)) {
+      setVaultError('');
+      setVaultNotice('Set a backup password first — backup files are locked with it.');
+      setVaultOpen(true);
+      return;
+    }
+    const envelope = await buildEncryptedBackupEnvelope(
+      session,
+      phaseState,
+      activeHlb,
+      policyGate.sensitiveIdRetentionAuthorized,
+    );
+    downloadEncryptedBackupFile(envelope, activeHlb);
+    setVaultNotice('Encrypted AES-256-GCM envelope (.nakshavault.json) downloaded.');
   };
 
-  const exportBackup = () => downloadPhaseTwoBackup(phaseState, activeHlb);
+  const exportHlbZip = async () => {
+    const session = vaultSessionRef.current;
+    if (!session || !sessionHasBackupPassphrase(session)) {
+      setVaultError('');
+      setVaultNotice('Set a backup password first — backup files are locked with it.');
+      setVaultOpen(true);
+      return;
+    }
+    const zipResult = await buildEncryptedHlbZipBackup(
+      session,
+      phaseState,
+      activeHlb,
+      policyGate.sensitiveIdRetentionAuthorized,
+    );
+    downloadEncryptedHlbZipBackup(zipResult);
+    setVaultNotice(
+      `Encrypted HLB ${activeHlb} backup (.zip) downloaded (${zipResult.manifest.householdCount} household${zipResult.manifest.householdCount === 1 ? '' : 's'}).`,
+    );
+  };
+
+  const handleExportFamilyPdf = (family: FamilyRecord, format: RegisterPdfFormat = 'words') => {
+    downloadFamilyRegisterPdf(family, policyGate.sensitiveIdRetentionAuthorized, { format });
+  };
+
+  const handleExportHlbPdf = (format: RegisterPdfFormat = 'words') => {
+    downloadHlbRegisterPdf(phaseState.families, activeHlb, policyGate.sensitiveIdRetentionAuthorized, { format });
+  };
+
+  const handleDeleteFamily = (familyId: string) => {
+    if (vaultStatus !== 'unlocked' || !vaultSessionRef.current) return;
+    commitState({
+      ...phaseState,
+      families: phaseState.families.filter(item => item.id !== familyId),
+    });
+  };
+
+  const handleConfirmWipeHlb = async () => {
+    const session = vaultSessionRef.current;
+    if (!session) {
+      setHlbWipeError('Unlock your encrypted vault before wiping HLB records.');
+      return;
+    }
+    setHlbWipeBusy(true);
+    setHlbWipeError('');
+    try {
+      const { nextState, stats } = wipeHlbFromState(phaseState, activeHlb);
+      const saved = await saveEncryptedVaultState(session, nextState, policyGate.sensitiveIdRetentionAuthorized);
+      vaultSessionRef.current = saved.session;
+      setPhaseState(saved.state);
+
+      let remoteSummary = '';
+      if (user?.id) {
+        const revokedAt = new Date().toISOString();
+        await supabase
+          .from('phase2_consents')
+          .update({ revoked_at: revokedAt })
+          .eq('user_id', user.id)
+          .eq('hlb', activeHlb);
+
+        const remoteRes = sessionHasBackupPassphrase(saved.session)
+          ? await wipeRemoteHlbCiphertext(
+            user.id,
+            saved.session,
+            saved.state,
+            activeHlb,
+            policyGate.sensitiveIdRetentionAuthorized,
+          )
+          : { ok: false as const, error: '' };
+        if (remoteRes.ok) {
+          setLastCloudSyncAt(new Date().toISOString());
+          remoteSummary = ' Remote encrypted records updated.';
+        } else if (remoteRes.error) {
+          remoteSummary = ` Local wipe succeeded (cloud sync pending: ${remoteRes.error}).`;
+        }
+      }
+
+      setHlbWipeOpen(false);
+      setWorkspaceOpen(false);
+      setVaultNotice(
+        `Wiped HLB ${stats.hlb}: removed ${stats.removedHouseholds} household${stats.removedHouseholds === 1 ? '' : 's'}, ${stats.removedMembers} member${stats.removedMembers === 1 ? '' : 's'}, and ${stats.removedDocuments} document${stats.removedDocuments === 1 ? '' : 's'}.${remoteSummary}`,
+      );
+    } catch (caught) {
+      setHlbWipeError(caught instanceof Error ? caught.message : 'Could not wipe HLB data.');
+    } finally {
+      setHlbWipeBusy(false);
+    }
+  };
 
   const signOut = async () => {
+    vaultSessionRef.current = null;
+    setGeneratedRecoveryKey('');
+    setPhaseState(emptyPhaseTwoState());
+    setWorkspaceOpen(false);
+    setVaultOpen(false);
+    setVaultStatus('locked');
     await supabase.auth.signOut();
     navigate('/');
+  };
+
+  const openBackup = () => {
+    setAccountOpen(false);
+    setVaultError('');
+    setVaultOpen(true);
   };
 
   return (
@@ -378,216 +1449,379 @@ export default function PhaseTwoDashboard({
           hlb={activeHlb}
           families={phaseState.families}
           entitlement={entitlement}
+          accountTrialRemaining={activeHlbFreeLeft}
+          maxMembersPerHousehold={plan.membersPerHousehold}
+          realScansEnabled={policyGate.realScansEnabled}
+          sensitiveIdRetentionAuthorized={policyGate.sensitiveIdRetentionAuthorized}
           onBack={() => setWorkspaceOpen(false)}
           onSaveFamily={saveFamily}
+          onDeleteFamily={handleDeleteFamily}
           onRequestPayment={() => setPlanOpen(true)}
-          onExport={exportBackup}
+          onExport={() => void exportHlbZip()}
+          onExportFamilyPdf={handleExportFamilyPdf}
+          onExportHlbPdf={handleExportHlbPdf}
+          onOpenVault={openBackup}
+          onOpenHlbWipe={() => { setHlbWipeError(''); setHlbWipeOpen(true); }}
         />
       ) : (
-        <div className="phase2-dashboard min-h-screen bg-[var(--color-canvas)] text-[var(--color-ink)] lg:flex">
-          <aside className="phase2-sidebar sticky top-0 hidden h-screen w-64 shrink-0 flex-col px-4 py-5 lg:flex">
-            <Brand compact={false} />
-            <nav className="mt-7 flex-1 space-y-1" aria-label="Phase 2 navigation">
-              {navItems.map(item => <SidebarButton key={item.id} item={item} active={activeSection === item.id} onClick={() => goToSection(item.id)} />)}
-            </nav>
-            <div className="phase2-soft-panel mt-6 p-4">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--color-ink-tertiary)]">Phase 1 stays here</p>
-              <button type="button" onClick={() => goToSection('phase1')} className="mt-2 flex w-full items-center justify-between text-xs font-bold text-[var(--color-accent)]">HLB maps <Icon name="arrow-right" size={15} /></button>
+        <div className="home-screen min-h-screen bg-[var(--color-canvas)] text-[var(--color-ink)]">
+          <header className="sticky top-0 z-30 border-b border-[var(--color-hairline)] bg-[var(--color-canvas)]/90 backdrop-blur-xl">
+            <div className="mx-auto flex max-w-3xl items-center justify-between gap-3 px-4 py-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <img src="/logo.png" alt="" className="h-9 w-9 shrink-0 object-contain" />
+                <span className="truncate text-lg font-black tracking-tight">NakshaBot</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {onSwitchPhase && (
+                  <PhaseToggle
+                    active="phase2"
+                    onSwitch={phase => { if (phase === 'phase1') onSwitchPhase(); }}
+                  />
+                )}
+                <button
+                  type="button"
+                  onClick={() => (user?.id ? setAccountOpen(true) : navigate(signInHref))}
+                  className="flex min-h-11 items-center gap-2 rounded-full border border-[var(--color-hairline)] bg-[var(--color-surface)] py-1 pl-1 pr-3 text-sm font-semibold shadow-sm"
+                  aria-label="Account and help"
+                >
+                  <Avatar name={displayName || 'Guest'} />
+                  <span className="hidden sm:inline">{user?.id ? 'Account' : 'Sign in'}</span>
+                  <Icon name="menu" size={16} className="sm:hidden" />
+                </button>
+              </div>
             </div>
-            <button type="button" onClick={() => setProfileOpen(true)} className="mt-4 flex items-center gap-3 rounded-[var(--radius-md)] p-2 text-left hover:bg-[var(--color-surface-2)]">
-              <Avatar name={displayName} />
-              <span className="min-w-0"><span className="block truncate text-xs font-bold">{displayName}</span><span className="block truncate text-[10px] text-[var(--color-ink-tertiary)]">{user?.email || 'Guest preview'}</span></span>
-            </button>
-          </aside>
+          </header>
 
-          <div className="min-w-0 flex-1">
-            <header className="phase2-workspace-header sticky top-0 z-30 border-b border-[var(--color-hairline)] backdrop-blur-xl lg:hidden">
-              <div className="flex items-center justify-between gap-3 px-4 py-3">
-                <Brand compact />
-                <button type="button" onClick={() => setProfileOpen(true)} aria-label="Open account"><Avatar name={displayName} small /></button>
+          <main className="mx-auto w-full max-w-3xl px-4 pb-24 pt-6">
+            <h1 className="text-2xl font-extrabold tracking-tight sm:text-3xl">
+              {firstName ? `Namaste, ${firstName}` : 'Namaste'}
+            </h1>
+            <p className="mt-1 text-[15px] text-[var(--color-ink-secondary)]">
+              {user?.id ? 'Choose your HLB and start work. · अपना HLB चुनें और काम शुरू करें।' : 'Sign in to start your HLB work.'}
+            </p>
+
+            {paymentMessage && (
+              <div role="status" className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] bg-[var(--color-accent-tint)] p-3 text-sm text-[var(--color-accent)]">
+                <span>{paymentMessage}</span>
+                {!user?.id && <a href={signInHref} className="rounded-full bg-white px-3 py-1 font-bold shadow-sm">Sign in</a>}
+                {user?.id && pendingOrderId && (
+                  <button
+                    type="button"
+                    disabled={verifyingPayment}
+                    onClick={() => void verifyPaymentOrder({ orderId: pendingOrderId })}
+                    className="rounded-full bg-white px-3 py-1 font-bold shadow-sm disabled:opacity-60"
+                  >
+                    {verifyingPayment ? 'Checking…' : 'Check payment again'}
+                  </button>
+                )}
               </div>
-            </header>
+            )}
+            {projectError && <p className="mt-4 rounded-[var(--radius-md)] bg-amber-50 p-3 text-sm text-amber-800">{projectError}</p>}
 
-            <main id="phase2-overview" className="mx-auto w-full max-w-6xl px-4 pb-32 pt-7 sm:px-6 sm:pt-9 lg:px-8 lg:pb-12">
-              <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="phase2-eyebrow">Phase 2</span>
-                    <span className="text-[11px] font-semibold text-[var(--color-ink-tertiary)]">Family data workspace</span>
-                  </div>
-                  <h1 className="mt-3 text-[28px] font-extrabold tracking-[-0.04em] text-[var(--color-ink)] sm:text-4xl">Namaste, {displayName}</h1>
-                  <p className="mt-2 text-sm leading-relaxed text-[var(--color-ink-secondary)]">A calm place to scan, review and organise every family.</p>
+            {!user?.id ? (
+              <section className="mt-6 rounded-[var(--radius-xl)] border border-[var(--color-hairline)] bg-[var(--color-surface)] p-6 text-center shadow-sm">
+                <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[var(--color-accent-tint)] text-[var(--color-accent)]"><Icon name="hlb" size={28} /></span>
+                <h2 className="mt-4 text-lg font-bold">Your HLBs will appear here</h2>
+                <p className="mt-1 text-sm text-[var(--color-ink-secondary)]">Make the map and fill family details for each HLB.</p>
+                <div className="mt-5 flex flex-col gap-2 sm:flex-row sm:justify-center">
+                  <Button size="lg" onClick={() => navigate(signInHref)}>Sign in</Button>
+                  {onDemoMap && <Button size="lg" variant="tinted" onClick={onDemoMap}>Try a demo map</Button>}
                 </div>
-                <button type="button" onClick={() => setPlanOpen(true)} className="inline-flex w-fit items-center gap-2 rounded-full border border-[var(--color-hairline)] bg-[var(--color-surface)] px-3.5 py-2 text-xs font-bold text-[var(--color-ink-secondary)] shadow-sm"><Icon name="plan" size={15} className="text-[var(--color-accent)]" /> ₹{PHASE_TWO_PLAN.priceInr} scan pack</button>
-              </div>
-
-              {projectError && <p className="mt-4 rounded-[var(--radius-md)] bg-amber-50 p-3 text-xs text-amber-800">{projectError} You can still use a manually entered HLB.</p>}
-              {paymentMessage && <p role="status" className="mt-4 rounded-[var(--radius-md)] bg-[var(--color-accent-tint)] p-3 text-xs leading-relaxed text-[var(--color-accent)]">{paymentMessage}</p>}
-
-              <section className="phase2-hero phase2-panel relative mt-6 overflow-hidden p-5 sm:p-7">
-                <div className="relative z-10 max-w-xl">
-                  <span className="phase2-eyebrow"><Icon name="sparkles" size={13} /> Your workspace is ready</span>
-                  <h2 className="mt-4 text-2xl font-extrabold leading-tight tracking-[-0.035em] sm:text-3xl">Family data, finally in order.</h2>
-                  <p className="mt-3 max-w-md text-sm leading-relaxed text-[var(--color-ink-secondary)]">Turn scanned documents into clean family cards, with the head first and every relationship easy to review.</p>
-                  <div className="mt-5 flex flex-col gap-2 sm:flex-row">
-                    <Button onClick={() => beginPhaseTwo('workspace')} icon={<Icon name="arrow-right" size={18} />} iconPosition="right">Review consent & start</Button>
-                    <Button onClick={() => beginPhaseTwo('sample')} variant="plain" className="hover:bg-[var(--color-accent-tint)]" icon={<Icon name="tree" size={17} />}>Preview a sample</Button>
-                  </div>
-                  <p className="mt-3 text-[11px] leading-relaxed text-[var(--color-ink-tertiary)]">{PHASE_TWO_PLAN.trialHouseholdsPerHlb} free households per HLB · up to {PHASE_TWO_PLAN.membersPerHousehold} members each · consent required first</p>
-                </div>
-                <div className="phase2-hero-art pointer-events-none absolute -right-5 bottom-0 hidden w-64 sm:block" aria-hidden="true"><PreviewTree /></div>
               </section>
-
-              <section className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4" aria-label="Phase 2 summary">
-                <StatCard icon="hlb" label="Phase 1 HLB" value={activeHlb} detail={projects.length ? `${projects.length} map${projects.length === 1 ? '' : 's'}` : 'Preview / manual'} />
-                <StatCard icon="users" label="Households" value={String(realHouseholdCount)} detail={`${memberCount} member cards`} />
-                <StatCard icon="clock" label="Free households left" value={String(trialRemaining(entitlement))} detail={`of ${PHASE_TWO_PLAN.trialHouseholdsPerHlb} · ${PHASE_TWO_PLAN.membersPerHousehold} members each`} />
-                <StatCard icon="scan" label="Paid scans" value={String(entitlement.paidCredits)} detail={entitlement.paid ? 'Pack unlocked' : '₹299 to unlock'} />
-              </section>
-
-              <section id="phase2-hlbs" className="mt-8 scroll-mt-24">
-                <div className="mb-3 flex items-end justify-between gap-3">
-                  <div><h2 className="phase2-section-title">Your HLB records</h2><p className="phase2-section-copy">Choose a Phase 1 HLB, or enter its number manually.</p></div>
-                  <span className="hidden rounded-full bg-[var(--color-surface-2)] px-2.5 py-1 text-[10px] font-bold text-[var(--color-ink-secondary)] sm:inline">{hlbOptions.length} available</span>
+            ) : (
+              <>
+                <div className="mt-6 flex items-center justify-between gap-3">
+                  <h2 className="text-base font-bold">
+                    Your HLBs <span className="font-semibold text-[var(--color-ink-tertiary)]">{ownedKeys.length}/{MAX_HLBS_PER_ACCOUNT}</span>
+                  </h2>
+                  <Button
+                    size="sm"
+                    variant={hlbRows.length === 0 ? 'filled' : 'tinted'}
+                    onClick={() => { setAddHlbError(atHlbLimit ? `You can work on up to ${MAX_HLBS_PER_ACCOUNT} HLBs.` : ''); setAddHlbOpen(true); }}
+                    icon={<Icon name="plus" size={16} />}
+                  >
+                    Add HLB
+                  </Button>
                 </div>
-                <div className="phase2-panel p-4 sm:p-5">
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                    <div className="flex-1">
-                      <label htmlFor="phase2-hlb-input" className="text-xs font-bold text-[var(--color-ink-secondary)]">Phase 1 HLB number</label>
-                      <input id="phase2-hlb-input" value={hlbInput} onChange={event => { setHlbInput(event.target.value); setHlbError(''); }} placeholder="e.g. 0042" className="phase2-field mt-1.5 min-h-11 w-full rounded-[var(--radius-md)] border bg-[var(--color-surface)] px-3 text-sm outline-none focus:ring-2 focus:ring-[var(--color-accent)]" />
-                      {hlbError && <p className="mt-1 text-[11px] text-[var(--color-danger)]">{hlbError}</p>}
+
+                {hlbRows.length > 4 && (
+                  <label className="mt-3 flex min-h-11 items-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-hairline)] bg-[var(--color-surface)] px-3">
+                    <Icon name="search" size={17} className="text-[var(--color-ink-tertiary)]" />
+                    <input
+                      value={searchQuery}
+                      onChange={event => setSearchQuery(event.target.value)}
+                      placeholder="Find HLB number or place"
+                      className="min-w-0 flex-1 bg-transparent text-[15px] outline-none"
+                      inputMode="search"
+                    />
+                  </label>
+                )}
+
+                <div className="mt-3 space-y-3">
+                  {loadingProjects && hlbRows.length === 0 ? (
+                    <div className="rounded-[var(--radius-xl)] border border-[var(--color-hairline)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink-secondary)]">Loading your HLBs…</div>
+                  ) : hlbRows.length === 0 ? (
+                    <div className="rounded-[var(--radius-xl)] border border-dashed border-[var(--color-hairline)] bg-[var(--color-surface)] p-6 text-center">
+                      <p className="text-base font-bold">No HLB yet</p>
+                      <p className="mt-1 text-sm text-[var(--color-ink-secondary)]">Add the HLB number from your assignment to begin.</p>
+                      <Button className="mt-4" size="lg" onClick={() => { setAddHlbError(''); setAddHlbOpen(true); }} icon={<Icon name="plus" size={18} />}>Add HLB</Button>
                     </div>
-                    <Button onClick={useManualHlb} className="shrink-0" icon={<Icon name="arrow-right" size={16} />} iconPosition="right">Use this HLB</Button>
-                  </div>
-                  <div className="phase2-soft-panel mt-4 flex items-center gap-2 p-3">
-                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white text-[var(--color-accent)]"><Icon name="hlb" size={18} /></span>
-                    <div className="min-w-0 flex-1"><p className="text-sm font-bold">HLB {activeHlb}</p><p className="mt-0.5 text-[11px] leading-relaxed text-[var(--color-ink-secondary)]">{realHouseholdCount ? `${realHouseholdCount} Phase 2 household${realHouseholdCount === 1 ? '' : 's'} saved here` : 'No Phase 2 households yet — start with a scan'}</p></div>
-                    <Button size="sm" variant="tinted" onClick={() => beginPhaseTwo('workspace')}>Open</Button>
-                  </div>
-                  {hlbOptions.length > 1 && <div className="mt-3 flex gap-2 overflow-x-auto pb-1 scrollbar-thin">{hlbOptions.map(option => <button type="button" key={option.hlb} onClick={() => selectHlb(option.hlb)} className={`flex shrink-0 items-center gap-2 rounded-full border px-3 py-2 text-xs font-semibold transition-colors ${option.hlb === activeHlb ? 'border-[var(--color-accent)] bg-[var(--color-accent-tint)] text-[var(--color-accent)]' : 'border-[var(--color-hairline)] text-[var(--color-ink-secondary)]'}`}><Icon name="hlb" size={13} /> HLB {option.hlb}{option.hasRecords ? ' · records' : ''}</button>)}</div>}
+                  ) : visibleRows.length === 0 ? (
+                    <p className="rounded-[var(--radius-md)] bg-[var(--color-surface-2)] p-4 text-sm text-[var(--color-ink-secondary)]">No HLB matches “{searchQuery}”.</p>
+                  ) : (
+                    visibleRows.map(row => (
+                      <HlbCard
+                        key={row.hlb}
+                        row={row}
+                        highlighted={row.hlb === normalizeHlb(selectedHlb)}
+                        onMap={() => openMap(row)}
+                        onFamilies={() => openFamilies(row.hlb)}
+                      />
+                    ))
+                  )}
                 </div>
-              </section>
 
-              <section className="mt-8">
-                <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between"><div><h2 className="phase2-section-title">See the family card flow</h2><p className="phase2-section-copy">A fictional preview — replace every detail with your own document.</p></div><button type="button" onClick={() => beginPhaseTwo('sample')} className="inline-flex shrink-0 items-center gap-1 self-start whitespace-nowrap text-xs font-bold text-[var(--color-accent)] sm:self-auto">Open sample <Icon name="arrow-right" size={14} /></button></div>
-                <div className="grid gap-3 md:grid-cols-[1.1fr_1fr]">
-                  <div className="phase2-panel p-4 sm:p-5">
-                    <div className="flex items-center gap-3"><Avatar name={memberName(sampleHead || sampleFamily.members[0])} large /><div><div className="flex items-center gap-2"><h3 className="text-sm font-bold">{memberName(sampleHead || sampleFamily.members[0])}</h3><span className="rounded-full bg-amber-50 px-2 py-0.5 text-[9px] font-bold text-amber-700">SAMPLE</span></div><p className="mt-1 text-[11px] text-[var(--color-ink-secondary)]">Head of household · {sampleHead?.fields.occupation}</p></div></div>
-                    <div className="mt-4 grid grid-cols-3 gap-2 border-t border-[var(--color-hairline)] pt-3"><MiniDetail label="Age" value="38 yrs" /><MiniDetail label="Relation" value="Head" /><MiniDetail label="Work" value="Private worker" /></div>
-                  </div>
-                  <div className="phase2-soft-panel p-4 sm:p-5">
-                    <div className="flex items-center gap-2 text-xs font-bold text-[var(--color-ink-secondary)]"><Icon name="tree" size={17} className="text-[var(--color-accent)]" /> Head · spouse · child</div>
-                    <div className="mt-3 flex flex-wrap gap-2">{sampleFamily.members.slice(1).map(member => <span key={member.id} className="rounded-full bg-white px-3 py-2 text-[11px] font-semibold text-[var(--color-ink-secondary)] shadow-sm">{memberName(member)} · {memberAgeLabel(member)}</span>)}</div>
-                    <p className="mt-4 text-[11px] leading-relaxed text-[var(--color-ink-tertiary)]">Tap any card to edit, review all fields, then swipe right to save.</p>
-                  </div>
-                </div>
-              </section>
-
-              <section className="mt-8 grid gap-3 sm:grid-cols-3" aria-label="How Phase 2 works">
-                <HowStep number="01" icon="scan" title="Scan" text="Choose a document image and extract text on your device." />
-                <HowStep number="02" icon="edit" title="Review" text="Check every suggestion, edit fields, and add raw notes." />
-                <HowStep number="03" icon="tree" title="Organise" text="Save ordered family cards with document and edit history." />
-              </section>
-
-              <section className="phase2-panel mt-8 overflow-hidden">
-                <div className="grid md:grid-cols-[1fr_1.2fr]">
-                  <div className="phase2-soft-panel p-5 sm:p-6"><p className="text-[10px] font-black uppercase tracking-widest text-[var(--color-accent)]">Simple, per-HLB pricing</p><div className="mt-2 flex items-end gap-1"><span className="text-4xl font-black tracking-tight">₹{PHASE_TWO_PLAN.priceInr}</span><span className="pb-1 text-xs text-[var(--color-ink-secondary)]">/ 100 households</span></div><p className="mt-3 text-xs leading-relaxed text-[var(--color-ink-secondary)]">Household scans and accountability history for the selected HLB. Try {PHASE_TWO_PLAN.trialHouseholdsPerHlb} free households first, with up to {PHASE_TWO_PLAN.membersPerHousehold} members each.</p></div>
-                  <div className="p-5 sm:p-6"><div className="flex items-center justify-between gap-3"><h2 className="text-base font-black">A pack that stays accountable</h2><Icon name="shield" size={21} className="text-[var(--color-accent)]" /></div><div className="mt-4 grid gap-2 sm:grid-cols-2"><PlanFeature text="100 household scans" /><PlanFeature text="Per-HLB usage" /><PlanFeature text="Document numbers" /><PlanFeature text="Edit history" /></div><Button className="mt-5" onClick={() => setPlanOpen(true)} icon={<Icon name="arrow-right" size={16} />} iconPosition="right">View plan & trial</Button></div>
-                </div>
-              </section>
-
-              <section id="phase1-maps" className="mt-8 scroll-mt-24">
-                <div className="mb-3 flex items-end justify-between gap-3"><div><div className="flex items-center gap-2"><h2 className="text-lg font-black tracking-tight">Phase 1 · HLB maps</h2><span className="rounded-full bg-[var(--color-surface-2)] px-2 py-0.5 text-[9px] font-bold text-[var(--color-ink-tertiary)]">KEPT</span></div><p className="mt-0.5 text-xs text-[var(--color-ink-secondary)]">Your existing map work is still available.</p></div><Button size="sm" variant="tinted" onClick={createProject} icon={<Icon name="plus" size={15} />}>New map</Button></div>
-                {loadingProjects ? <div className="phase2-panel p-5 text-xs text-[var(--color-ink-secondary)]">Loading Phase 1 maps…</div> : projects.length === 0 ? <div className="phase2-empty-state p-5 text-center"><p className="text-sm font-bold">No Phase 1 maps yet</p><p className="mt-1 text-xs text-[var(--color-ink-secondary)]">Create an HLB map first, then use its number in Phase 2.</p><Button className="mt-4" size="sm" onClick={createProject}>Create Phase 1 map</Button></div> : <div className="phase2-panel overflow-hidden">{projects.slice(0, 4).map(project => <div key={project.id} className="flex items-center gap-3 border-b border-[var(--color-hairline)] p-3.5 last:border-b-0"><span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--color-surface-2)] text-[var(--color-accent)]"><Icon name="map" size={18} /></span><button type="button" onClick={() => openProject(project)} className="min-w-0 flex-1 text-left"><span className="block truncate text-sm font-bold">{project.name || `HLB ${project.data?.hlbNumber || ''}`}</span><span className="mt-0.5 block text-[11px] text-[var(--color-ink-tertiary)]">HLB {project.data?.hlbNumber || '—'} · {project.payment_status}</span></button><Button size="sm" variant="plain" onClick={() => openProject(project)}>Open</Button></div>)}</div>}
-              </section>
-
-              <footer className="mt-8 flex flex-col gap-2 border-t border-[var(--color-hairline)] pt-5 text-[11px] text-[var(--color-ink-tertiary)] sm:flex-row sm:items-center sm:justify-between"><span>NakshaBot · organise and manage data</span><span>Preview records stay on this device until you save them.</span></footer>
-            </main>
-          </div>
-
-          <nav className="phase2-mobile-nav fixed inset-x-3 z-40 flex items-center justify-around px-1.5 py-1.5 lg:hidden" aria-label="Mobile navigation">
-            {navItems.map(item => <button type="button" key={item.id} onClick={() => goToSection(item.id)} className={`phase2-nav-item flex min-w-0 flex-1 flex-col items-center rounded-[var(--radius-md)] px-1 py-2 text-[9px] font-semibold transition-colors ${activeSection === item.id ? 'phase2-nav-item-active' : ''}`}><Icon name={item.icon} size={18} /><span className="mt-1 truncate">{item.label}</span></button>)}
-          </nav>
+                {draftsWithoutHlb > 0 && (
+                  <button type="button" onClick={() => setHlbCleanupOpen(true)} className="mt-4 text-sm font-semibold text-[var(--color-ink-secondary)] underline underline-offset-4">
+                    {draftsWithoutHlb} map draft{draftsWithoutHlb === 1 ? '' : 's'} without an HLB number
+                  </button>
+                )}
+              </>
+            )}
+          </main>
         </div>
       )}
 
-      <ConsentSheet open={consentOpen} hlb={activeHlb} onClose={() => { setConsentOpen(false); setPendingAction(null); }} onConsent={grantConsent} />
-      <PlanSheet open={planOpen} hlb={activeHlb} entitlement={entitlement} isSignedIn={Boolean(user?.id)} message={paymentMessage} onClose={() => setPlanOpen(false)} onStartTrial={startTrial} onPay={handlePay} />
+      {/* Add HLB */}
+      <Sheet open={addHlbOpen} onClose={() => setAddHlbOpen(false)} title="Add HLB" maxWidth="sm">
+        <div className="space-y-4">
+          {atHlbLimit ? (
+            <p className="rounded-[var(--radius-md)] bg-amber-50 p-3 text-sm leading-relaxed text-amber-900">
+              You already have {ownedKeys.length} HLBs. Each account can work on up to {MAX_HLBS_PER_ACCOUNT} HLBs with {sharedTrialLimit} free households total ({sharedTrialLeft} left). Open one of your HLBs instead.
+            </p>
+          ) : (
+            <p className="text-sm text-[var(--color-ink-secondary)]">
+              Type the HLB number from your assignment. You can add {MAX_HLBS_PER_ACCOUNT - ownedKeys.length} more.
+            </p>
+          )}
+          <input
+            value={addHlbInput}
+            onChange={event => { setAddHlbInput(event.target.value); setAddHlbError(''); }}
+            onKeyDown={event => { if (event.key === 'Enter') submitAddHlb(); }}
+            placeholder="e.g. 0042"
+            inputMode="numeric"
+            autoFocus
+            className="phase2-field min-h-14 w-full rounded-[var(--radius-md)] border bg-[var(--color-surface)] px-4 text-center text-2xl font-bold tracking-widest outline-none focus:ring-2 focus:ring-[var(--color-accent)]"
+          />
+          {addHlbError && <p className="text-sm font-semibold text-[var(--color-danger)]">{addHlbError}</p>}
+          <Button fullWidth size="lg" onClick={submitAddHlb}>Add HLB</Button>
+        </div>
+      </Sheet>
+
+      {/* How to make a map for an HLB that has none yet */}
+      <Sheet open={Boolean(mapChooserHlb)} onClose={() => setMapChooserHlb(null)} title={`Make map · HLB ${mapChooserHlb || ''}`} maxWidth="sm">
+        {mapChooserHlb && (
+          <div className="space-y-2.5">
+            <ChoiceButton icon="map" title="Draw on the map" detail="Recommended · नक्शे पर बनाएं" onClick={() => startNewMap(mapChooserHlb, 'draw')} primary />
+            <ChoiceButton icon="file" title="From GeoPDF" detail="Upload the official map PDF" onClick={() => startNewMap(mapChooserHlb, 'geopdf')} />
+            <ChoiceButton icon="cards" title="Block map" detail="Draw blocks by hand · ब्लॉक नक्शा" onClick={() => startNewMap(mapChooserHlb, 'block')} />
+            <ChoiceButton icon="users" title="Walk with GPS" detail="Field survey · फील्ड सर्वे" onClick={() => startNewMap(mapChooserHlb, 'walk')} />
+          </div>
+        )}
+      </Sheet>
+
+      <GeoPdfMapSheet
+        open={Boolean(geoPdfHlb)}
+        hlb={geoPdfHlb || ''}
+        onClose={() => setGeoPdfHlb(null)}
+        onExtracted={initialData => {
+          setGeoPdfHlb(null);
+          if (onNewProject) onNewProject(initialData);
+          else navigate('/app');
+        }}
+      />
+
+      {/* Account, help & backup */}
+      <Sheet open={accountOpen} onClose={() => setAccountOpen(false)} title="Account" maxWidth="sm" className="phase2-sheet" panelClassName="phase2-sheet-panel" closeIcon={<Icon name="close" size={18} />}>
+        <div className="space-y-2">
+          <div className="mb-3 flex items-center gap-3 rounded-[var(--radius-lg)] bg-[var(--color-surface-2)] p-3">
+            <Avatar name={displayName || 'You'} large />
+            <div className="min-w-0">
+              <p className="truncate text-base font-bold">{displayName || 'Enumerator'}</p>
+              <p className="truncate text-sm text-[var(--color-ink-secondary)]">{user?.email}</p>
+            </div>
+          </div>
+          <MenuRow icon="edit" label="Edit profile" onClick={() => { setAccountOpen(false); setProfileEditorOpen(true); }} />
+          <MenuRow icon="lock" label="Safety & backup" detail="Locked automatically" onClick={openBackup} />
+          <MenuRow icon="plan" label="Free households & scan packs" onClick={() => { setAccountOpen(false); setPlanOpen(true); }} />
+          {(hlbRegistry.reviewQueue.length > 0 || hlbRegistry.hiddenGroups.length > 0) && (
+            <MenuRow icon="map" label="Old map copies" onClick={() => { setAccountOpen(false); setHlbCleanupOpen(true); }} />
+          )}
+          {onDemoMap && <MenuRow icon="sparkles" label="Learn with a demo map" onClick={() => { setAccountOpen(false); onDemoMap(); }} />}
+          <div className="rounded-[var(--radius-lg)] border border-[var(--color-hairline)] p-3">
+            <p className="text-sm font-bold">Need help? · सहायता</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {HELP_PHONES.map(phone => (
+                <a key={phone} href={`tel:${phone}`} className="inline-flex min-h-11 items-center gap-2 rounded-full bg-[var(--color-accent-tint)] px-4 text-sm font-bold text-[var(--color-accent)]">
+                  <Icon name="phone" size={16} /> {phone}
+                </a>
+              ))}
+            </div>
+          </div>
+          <button type="button" onClick={() => void signOut()} className="mt-2 min-h-11 w-full rounded-[var(--radius-md)] text-sm font-bold text-[var(--color-danger)] hover:bg-rose-50">
+            Sign out
+          </button>
+        </div>
+      </Sheet>
+
+      <HlbCleanupSheet
+        open={hlbCleanupOpen}
+        registry={hlbRegistry}
+        onClose={() => setHlbCleanupOpen(false)}
+        onKeepGroup={handleKeepHlbGroup}
+        onSetGroupStatus={handleSetHlbGroupStatus}
+        onOpenInPhaseTwo={(hlbKey) => { setHlbCleanupOpen(false); openFamilies(hlbKey); }}
+      />
+      <VaultSheet
+        open={vaultOpen}
+        status={vaultStatus}
+        hlb={activeHlb}
+        userEmail={user?.email}
+        isSignedIn={Boolean(user?.id)}
+        hasLegacyPlaintext={hasLegacyPlaintext}
+        hasCloudVault={hasCloudVault}
+        lastCloudSyncAt={lastCloudSyncAt}
+        generatedRecoveryKey={generatedRecoveryKey}
+        retentionDays={vaultRetentionDays}
+        consentActive={consentGiven}
+        busy={vaultBusy}
+        error={vaultError}
+        notice={vaultNotice}
+        hasBackupPassphrase={hasBackupPassphrase}
+        hasRecoveryKey={hasRecoveryKey}
+        onAddBackupPassphrase={handleAddBackupPassphrase}
+        onClose={() => { setVaultOpen(false); if (vaultStatus !== 'unlocked') pendingOpenRef.current = null; }}
+        onAcknowledgeRecoveryKey={handleAcknowledgeRecoveryKey}
+        onCreateVault={handleCreateVault}
+        onUnlockVault={handleUnlockVault}
+        onRecoverVault={handleRecoverVault}
+        onRotatePassphrase={handleRotatePassphrase}
+        onSyncToCloud={handleSyncToCloud}
+        onPullFromCloud={handlePullFromCloud}
+        onRestoreBackupFile={handleRestoreBackupFile}
+        onLockVault={handleLockVault}
+        onExportEncryptedBackup={exportBackup}
+        onExportEncryptedZip={exportHlbZip}
+        onOpenHlbWipe={() => { setHlbWipeError(''); setHlbWipeOpen(true); }}
+        onPurgeExpired={handlePurgeExpired}
+        onRevokeConsent={handleRevokeConsent}
+        onResetVault={handleResetVault}
+      />
+      <HlbWipeSheet
+        open={hlbWipeOpen}
+        hlb={activeHlb}
+        householdCount={phaseState.families.filter(f => normalizeHlb(f.hlb) === normalizeHlb(activeHlb)).length}
+        memberCount={memberCount}
+        documentCount={phaseState.families
+          .filter(f => normalizeHlb(f.hlb) === normalizeHlb(activeHlb))
+          .reduce((sum, f) => sum + f.documents.length, 0)}
+        isSignedIn={Boolean(user?.id)}
+        busy={hlbWipeBusy}
+        error={hlbWipeError}
+        onClose={() => setHlbWipeOpen(false)}
+        onExportZipFirst={hasBackupPassphrase ? exportHlbZip : undefined}
+        onConfirmWipe={handleConfirmWipeHlb}
+      />
+      <PlanSheet
+        open={planOpen}
+        hlb={activeHlb}
+        entitlement={entitlement}
+        accountTrialUsed={sharedTrialUsed}
+        accountTrialLimit={sharedTrialLimit}
+        plan={plan}
+        isSignedIn={Boolean(user?.id)}
+        paying={paying}
+        verifying={verifyingPayment}
+        pendingOrderId={pendingOrderId}
+        signInHref={signInHref}
+        message={paymentMessage}
+        onClose={() => setPlanOpen(false)}
+        onStartTrial={startTrial}
+        onPay={handlePay}
+        onRetryVerify={pendingOrderId ? () => void verifyPaymentOrder({ orderId: pendingOrderId }) : undefined}
+      />
       {profileEditorOpen && <ProfileScreen
         user={user}
         userProfile={userProfile}
         onClose={() => setProfileEditorOpen(false)}
         onSaved={profile => onProfileUpdated?.(profile)}
       />}
-      <Sheet open={profileOpen} onClose={() => setProfileOpen(false)} title="Account & privacy" maxWidth="sm" className="phase2-sheet" panelClassName="phase2-sheet-panel" closeIcon={<Icon name="close" size={18} />}>
-        <div className="space-y-4">
-          <div className="flex items-center gap-3 rounded-[var(--radius-lg)] bg-[var(--color-surface-2)] p-4"><Avatar name={displayName} large /><div className="min-w-0"><p className="truncate text-sm font-bold">{displayName}</p><p className="mt-0.5 truncate text-xs text-[var(--color-ink-secondary)]">{user?.email || 'Guest preview'}</p></div></div>
-          <p className="text-xs leading-relaxed text-[var(--color-ink-secondary)]">Phase 2 records in this preview are stored in this browser. Export a backup before clearing browser data or switching devices.</p>
-          {user?.id && <Button fullWidth variant="tinted" onClick={() => { setProfileOpen(false); setProfileEditorOpen(true); }}>Edit profile details</Button>}
-          <Button fullWidth variant="tinted" onClick={exportBackup} icon={<Icon name="download" size={16} />}>Export Phase 2 backup</Button>
-          {user?.id && <Button fullWidth variant="plain" className="text-[var(--color-danger)]" onClick={signOut}>Sign out</Button>}
-        </div>
-      </Sheet>
     </>
   );
 }
 
-function Brand({ compact }: { compact: boolean }) {
+function HlbCard({ row, highlighted, onMap, onFamilies }: { row: HlbRow; highlighted: boolean; onMap: () => void; onFamilies: () => void }) {
+  const familyLabel = row.families === 0 ? 'No families yet' : `${row.families} famil${row.families === 1 ? 'y' : 'ies'} saved`;
+  const creditLabel = row.paidLeft > 0 ? `${row.paidLeft} paid left` : `${row.freeLeft} free left`;
   return (
-    <div className="flex items-center gap-2.5 px-1">
-      <img src="/logo.png" alt="NakshaBot" className="h-9 w-9 shrink-0 object-contain" />
-      <div className="min-w-0"><div className="flex items-center gap-2"><span className="truncate text-base font-black tracking-tight">NakshaBot</span><span className="rounded-full bg-[var(--color-accent-tint)] px-2 py-0.5 text-[9px] font-black text-[var(--color-accent)]">P2</span></div><p className="mt-0.5 truncate text-[10px] text-[var(--color-ink-tertiary)]">Family data, organised</p></div>
-    </div>
+    <article className={`rounded-[var(--radius-xl)] border bg-[var(--color-surface)] p-4 shadow-sm ${highlighted ? 'border-[var(--color-accent)]' : 'border-[var(--color-hairline)]'}`}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-2xl font-black tracking-tight">HLB {row.hlb}</p>
+          {(row.title || row.location) && (
+            <p className="mt-0.5 truncate text-sm text-[var(--color-ink-secondary)]">{[row.title, row.location].filter(Boolean).join(' · ')}</p>
+          )}
+        </div>
+        {row.isAssigned && <span className="shrink-0 rounded-full bg-[var(--color-surface-2)] px-2.5 py-1 text-xs font-bold text-[var(--color-ink-secondary)]">Assigned</span>}
+      </div>
+      <div className="mt-4 grid grid-cols-2 gap-2.5">
+        <button type="button" onClick={onMap} className="flex min-h-[72px] flex-col items-start justify-center rounded-[var(--radius-lg)] bg-[var(--color-surface-2)] px-3.5 py-3 text-left transition-colors hover:bg-[var(--color-accent-tint)]">
+          <span className="flex items-center gap-2 text-[15px] font-bold"><Icon name="map" size={18} className="text-[var(--color-accent)]" /> Map · नक्शा</span>
+          <span className={`mt-1 text-xs font-semibold ${row.mapDone ? 'text-emerald-700' : 'text-[var(--color-ink-secondary)]'}`}>{row.mapDone ? '✓ ' : ''}{row.hasMap ? row.mapLabel : 'Make the map'}</span>
+        </button>
+        <button type="button" onClick={onFamilies} className="flex min-h-[72px] flex-col items-start justify-center rounded-[var(--radius-lg)] bg-[var(--color-accent)] px-3.5 py-3 text-left text-white transition-opacity hover:opacity-90">
+          <span className="flex items-center gap-2 text-[15px] font-bold"><Icon name="users" size={18} /> Families · परिवार</span>
+          <span className="mt-1 text-xs font-semibold text-white/85">{familyLabel} · {creditLabel}</span>
+        </button>
+      </div>
+    </article>
   );
 }
 
-function SidebarButton({ item, active, onClick }: { item: { id: Section; label: string; icon: IconName }; active: boolean; onClick: () => void }) {
-  return <button type="button" onClick={onClick} className={`phase2-nav-item flex w-full items-center gap-3 rounded-[var(--radius-md)] px-3 py-3 text-left text-sm font-semibold ${active ? 'phase2-nav-item-active' : ''}`}><Icon name={item.icon} size={19} />{item.label}</button>;
+function ChoiceButton({ icon, title, detail, onClick, primary = false }: { icon: IconName; title: string; detail: string; onClick: () => void; primary?: boolean }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`flex min-h-16 w-full items-center gap-3 rounded-[var(--radius-lg)] border px-4 py-3 text-left transition-colors ${primary ? 'border-[var(--color-accent)] bg-[var(--color-accent-tint)]' : 'border-[var(--color-hairline)] bg-[var(--color-surface)] hover:bg-[var(--color-surface-2)]'}`}
+    >
+      <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${primary ? 'bg-[var(--color-accent)] text-white' : 'bg-[var(--color-surface-2)] text-[var(--color-accent)]'}`}><Icon name={icon} size={19} /></span>
+      <span className="min-w-0">
+        <span className="block text-[15px] font-bold">{title}</span>
+        <span className="block text-sm text-[var(--color-ink-secondary)]">{detail}</span>
+      </span>
+    </button>
+  );
 }
 
-function Avatar({ name, small = false, large = false }: { name: string; small?: boolean; large?: boolean }) {
-  const size = large ? 'h-12 w-12 text-sm' : small ? 'h-8 w-8 text-[10px]' : 'h-9 w-9 text-xs';
+function MenuRow({ icon, label, detail, onClick }: { icon: IconName; label: string; detail?: string; onClick: () => void }) {
+  return (
+    <button type="button" onClick={onClick} className="flex min-h-12 w-full items-center gap-3 rounded-[var(--radius-md)] px-2 py-2 text-left hover:bg-[var(--color-surface-2)]">
+      <Icon name={icon} size={19} className="shrink-0 text-[var(--color-accent)]" />
+      <span className="min-w-0 flex-1">
+        <span className="block text-[15px] font-semibold">{label}</span>
+        {detail && <span className="block text-xs text-[var(--color-ink-tertiary)]">{detail}</span>}
+      </span>
+      <Icon name="chevron" size={16} className="shrink-0 text-[var(--color-ink-tertiary)]" />
+    </button>
+  );
+}
+
+function Avatar({ name, large = false }: { name: string; large?: boolean }) {
+  const size = large ? 'h-12 w-12 text-sm' : 'h-9 w-9 text-xs';
   return <span className={`flex shrink-0 items-center justify-center rounded-full bg-[var(--color-accent-tint)] font-black text-[var(--color-accent)] ${size}`}>{initials(name)}</span>;
-}
-
-function StatCard({ icon, label, value, detail }: { icon: IconName; label: string; value: string; detail: string }) {
-  return <div className="phase2-panel p-4 sm:p-5"><div className="flex items-center justify-between gap-2"><span className="phase2-icon-tile h-9 w-9 shrink-0"><Icon name={icon} size={17} /></span><span className="text-right text-[10px] font-bold uppercase leading-relaxed tracking-wide text-[var(--color-ink-tertiary)]">{label}</span></div><p className="mt-4 text-3xl font-extrabold tracking-[-0.04em]">{value}</p><p className="mt-1 text-[11px] leading-relaxed text-[var(--color-ink-tertiary)]">{detail}</p></div>;
-}
-
-function MiniDetail({ label, value }: { label: string; value: string }) {
-  return <div className="min-w-0"><p className="text-[9px] font-bold uppercase tracking-wide text-[var(--color-ink-tertiary)]">{label}</p><p className="mt-1 truncate text-[11px] font-semibold text-[var(--color-ink-secondary)]">{value}</p></div>;
-}
-
-function HowStep({ number, icon, title, text }: { number: string; icon: IconName; title: string; text: string }) {
-  return <div className="phase2-panel p-4"><div className="flex items-center justify-between"><span className="phase2-icon-tile h-9 w-9"><Icon name={icon} size={18} /></span><span className="text-[10px] font-black text-[var(--color-ink-tertiary)]">{number}</span></div><h3 className="mt-3 text-sm font-bold">{title}</h3><p className="mt-1 text-[11px] leading-relaxed text-[var(--color-ink-secondary)]">{text}</p></div>;
-}
-
-function PlanFeature({ text }: { text: string }) {
-  return <span className="flex items-center gap-2 text-[11px] font-semibold text-[var(--color-ink-secondary)]"><span className="flex h-4 w-4 items-center justify-center rounded-full bg-[var(--color-accent-tint)] text-[var(--color-accent)]"><Icon name="check" size={11} /></span>{text}</span>;
-}
-
-function PreviewTree() {
-  return <svg viewBox="0 0 260 220" fill="none" className="h-full w-full"><circle cx="130" cy="35" r="22" fill="currentColor" fillOpacity=".18" /><circle cx="55" cy="165" r="18" fill="currentColor" fillOpacity=".12" /><circle cx="130" cy="165" r="18" fill="currentColor" fillOpacity=".12" /><circle cx="205" cy="165" r="18" fill="currentColor" fillOpacity=".12" /><path d="M130 57v45M130 102H55v45M130 102v45M130 102h75v45" stroke="currentColor" strokeWidth="3" strokeLinecap="round" /><path d="M118 35h24M130 23v24" stroke="currentColor" strokeWidth="3" strokeLinecap="round" /></svg>;
-}
-
-function entitlementFromServer(record: any, fallback: HlbEntitlement): HlbEntitlement {
-  if (!record) return fallback;
-  return {
-    id: record.id || fallback.id,
-    // Trial usage is stored locally while the signed-in payment row is server-side.
-    // Never replace a higher local count with the row's older zero/default value.
-    trialUsed: typeof record.trial_used === 'number' ? Math.max(record.trial_used, fallback.trialUsed) : fallback.trialUsed,
-    trialLimit: typeof record.trial_limit === 'number' ? record.trial_limit : fallback.trialLimit,
-    paidCredits: typeof record.paid_credits === 'number' ? record.paid_credits : fallback.paidCredits,
-    paid: Boolean(record.paid),
-    updatedAt: record.updated_at || fallback.updatedAt,
-  };
 }
 
 function initials(name: string): string {
   return name.split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase() || '—';
-}
-
-function memberAgeLabel(member: FamilyRecord['members'][number]): string {
-  return member.fields.age ? `${member.fields.age} yrs` : 'Age —';
 }

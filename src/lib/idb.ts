@@ -3,6 +3,7 @@ import type { PlacedSymbol, Coordinate } from '../types';
 
 export interface SurveySession {
   session_id: string;
+  user_id?: string;
   hlb_number: string;
   state: 'active' | 'completed' | 'paused';
   created_at: string;
@@ -128,6 +129,13 @@ export const idbStore = {
   async getAllSessions(): Promise<SurveySession[]> {
     const db = await getDB();
     return db.getAll('survey_sessions');
+  },
+
+  async getSessionsForUser(userId?: string | null): Promise<SurveySession[]> {
+    const all = await this.getAllSessions();
+    if (!userId) return all.filter(session => !session.user_id);
+    // Include legacy sessions created before user_id tagging plus sessions belonging to this user.
+    return all.filter(session => !session.user_id || session.user_id === userId);
   },
 
   async updateSessionState(session_id: string, state: SurveySession['state'], extra?: Partial<SurveySession>) {

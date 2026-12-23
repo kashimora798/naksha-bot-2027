@@ -1,9 +1,73 @@
-export const PHASE_TWO_PLAN = {
+export interface PhaseTwoPlanConfig {
+  planCode: string;
+  displayName: string;
+  pricePaise: number;
+  priceInr: number;
+  householdScans: number;
+  /** Shared free-household pool across ALL HLBs on one account (max 3 HLBs). */
+  trialHouseholdsPerHlb: number;
+  membersPerHousehold: number;
+  currency: string;
+}
+
+export const PHASE_TWO_PLAN: PhaseTwoPlanConfig = {
+  planCode: 'pack_100',
+  displayName: '100 Household Scan Pack',
+  pricePaise: 29900,
   priceInr: 299,
   householdScans: 100,
   trialHouseholdsPerHlb: 10,
   membersPerHousehold: 10,
-} as const;
+  currency: 'INR',
+};
+
+export function normalizeHlb(raw: string | null | undefined): string {
+  const value = String(raw || '')
+    .trim()
+    .replace(/^HLB[\s\-_:]*/i, '')
+    .replace(/\s+/g, '')
+    .toUpperCase();
+  // "42", "042" and "0042" are the same HLB — store 1–4 digit codes as 4 digits.
+  return /^\d{1,4}$/.test(value) ? value.padStart(4, '0') : value;
+}
+
+export function formatInrFromPaise(pricePaise: number): string {
+  const rupees = pricePaise / 100;
+  return Number.isInteger(rupees) ? `₹${rupees}` : `₹${rupees.toFixed(2)}`;
+}
+
+export function planFromServer(record: any, fallback: PhaseTwoPlanConfig = PHASE_TWO_PLAN): PhaseTwoPlanConfig {
+  if (!record || typeof record !== 'object') return fallback;
+  const pricePaise = typeof record.price_paise === 'number' && record.price_paise > 0
+    ? Math.round(record.price_paise)
+    : fallback.pricePaise;
+  return {
+    planCode: typeof record.plan_code === 'string' && record.plan_code ? record.plan_code : fallback.planCode,
+    displayName: typeof record.display_name === 'string' && record.display_name ? record.display_name : fallback.displayName,
+    pricePaise,
+    priceInr: Number((pricePaise / 100).toFixed(2)),
+    householdScans: typeof record.households_per_pack === 'number' && record.households_per_pack > 0
+      ? Math.round(record.households_per_pack)
+      : fallback.householdScans,
+    trialHouseholdsPerHlb: typeof record.trial_households_per_hlb === 'number' && record.trial_households_per_hlb >= 0
+      ? Math.round(record.trial_households_per_hlb)
+      : fallback.trialHouseholdsPerHlb,
+    membersPerHousehold: typeof record.members_per_household === 'number' && record.members_per_household > 0
+      ? Math.round(record.members_per_household)
+      : fallback.membersPerHousehold,
+    currency: typeof record.currency === 'string' && record.currency ? record.currency : fallback.currency,
+  };
+}
+
+/** Allow only same-origin relative paths for post-auth redirects (blocks open redirects). */
+export function safeReturnPath(raw: string | null | undefined, fallback = '/app'): string {
+  if (!raw || typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
+    return fallback;
+  }
+  return trimmed;
+}
 
 export type MemberSource = 'manual' | 'ocr' | 'ai' | 'sample';
 export type FamilyStatus = 'draft' | 'reviewed';
@@ -15,6 +79,8 @@ export interface FamilyMember {
   fields: Record<string, string>;
   createdAt: string;
   updatedAt: string;
+  /** Set when the enumerator confirmed this member's card (✓ / swipe right). */
+  reviewedAt?: string;
 }
 
 export interface PhaseTwoDocument {
@@ -23,6 +89,8 @@ export interface PhaseTwoDocument {
   familyId?: string;
   memberId?: string;
   documentNumber: string;
+  documentType?: string;
+  extractionTier?: string;
   fileName: string;
   extractedText: string;
   createdAt: string;
@@ -54,14 +122,64 @@ export interface HlbEntitlement {
   trialUsed: number;
   trialLimit: number;
   paidCredits: number;
+  paidCreditsUsed?: number;
+  packsPurchased?: number;
   paid: boolean;
+  paymentStatus?: string;
   updatedAt: string;
+}
+
+export const PHASE_TWO_CONSENT_VERSION = 2;
+export const PHASE_TWO_POLICY_VERSION = '2026-12-phase2-v2';
+
+export interface ConsentAcknowledgements {
+  purposeArrangementNotVerification: boolean;
+  onDeviceOcrAndVaultEncryption: boolean;
+  sensitiveIdsRedactedByDefault: boolean;
+  revocableAndRetentionBound: boolean;
 }
 
 export interface ConsentRecord {
   hlb: string;
   givenAt: string;
   version: number;
+  policyVersion?: string;
+  retentionDays?: number;
+  acknowledgements?: ConsentAcknowledgements;
+  respondentConsentConfirmed?: boolean;
+  revokedAt?: string | null;
+}
+
+export function isActiveConsent(record: ConsentRecord | null | undefined): boolean {
+  if (!record || record.revokedAt) return false;
+  if ((record.version ?? 0) < PHASE_TWO_CONSENT_VERSION) return false;
+  if (!record.respondentConsentConfirmed) return false;
+  const ack = record.acknowledgements;
+  if (!ack) return false;
+  return Boolean(
+    ack.purposeArrangementNotVerification &&
+    ack.onDeviceOcrAndVaultEncryption &&
+    ack.sensitiveIdsRedactedByDefault &&
+    ack.revocableAndRetentionBound,
+  );
+}
+
+export function createConsentRecord(
+  hlb: string,
+  retentionDays: number,
+  acknowledgements: ConsentAcknowledgements,
+  respondentConsentConfirmed: boolean,
+): ConsentRecord {
+  return {
+    hlb: normalizeHlb(hlb) || hlb,
+    givenAt: new Date().toISOString(),
+    version: PHASE_TWO_CONSENT_VERSION,
+    policyVersion: PHASE_TWO_POLICY_VERSION,
+    retentionDays: Math.max(1, Math.min(365, Math.round(retentionDays || 30))),
+    acknowledgements,
+    respondentConsentConfirmed,
+    revokedAt: null,
+  };
 }
 
 export interface PhaseTwoState {
@@ -100,7 +218,22 @@ const relationOptions = [
   'Mother / माता',
   'Brother / भाई',
   'Sister / बहन',
-  'Grandchild / पोता/पोत्री',
+  'Daughter-in-law / बहू',
+  'Son-in-law / दामाद',
+  'Father-in-law / ससुर',
+  'Mother-in-law / सास',
+  'Grandson / पोता',
+  'Granddaughter / पोती',
+  'Grandchild / पोता/पोती',
+  'Grandfather / दादा',
+  'Grandmother / दादी',
+  'Brother-in-law / देवर/जेठ/साला',
+  'Sister-in-law / भाभी/ननद/साली',
+  'Uncle / चाचा/ताऊ/मामा',
+  'Aunt / चाची/ताई/मामी',
+  'Nephew / भतीजा/भांजा',
+  'Niece / भतीजी/भांजी',
+  'Cousin / चचेरा/ममेरा भाई-बहन',
   'Other relative / अन्य रिश्तेदार',
   'Not related / संबंधित नहीं',
 ];
@@ -246,15 +379,25 @@ export function memberName(member: FamilyMember): string {
 }
 
 export function memberAge(member: FamilyMember): string {
-  const dob = member.fields.dateOfBirth;
-  if (!dob) return member.fields.age || '—';
-  const birth = new Date(`${dob}T00:00:00`);
-  if (Number.isNaN(birth.getTime())) return member.fields.age || '—';
+  const dob = member.fields.dateOfBirth?.trim();
+  const fallbackAge = (): string => {
+    const raw = member.fields.age?.trim();
+    if (raw !== undefined && raw !== '' && /^\d{1,3}$/.test(raw)) {
+      const n = Number.parseInt(raw, 10);
+      if (n >= 0 && n < 130) return String(n);
+    }
+    return '—';
+  };
+  if (!dob) return fallbackAge();
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(dob) ? dob : parseDate(dob);
+  if (!iso) return fallbackAge();
+  const birth = new Date(`${iso}T00:00:00`);
+  if (Number.isNaN(birth.getTime())) return fallbackAge();
   const today = new Date();
   let age = today.getFullYear() - birth.getFullYear();
   const month = today.getMonth() - birth.getMonth();
   if (month < 0 || (month === 0 && today.getDate() < birth.getDate())) age -= 1;
-  return age >= 0 && age < 130 ? String(age) : member.fields.age || '—';
+  return age >= 0 && age < 130 ? String(age) : fallbackAge();
 }
 
 export function createFamily(hlb: string, head?: FamilyMember): FamilyRecord {
@@ -433,32 +576,145 @@ export function emptyPhaseTwoState(): PhaseTwoState {
   return { families: [], entitlements: {}, consents: {} };
 }
 
-export function getEntitlement(state: PhaseTwoState, hlb: string): HlbEntitlement {
+export function getEntitlement(
+  state: PhaseTwoState,
+  hlb: string,
+  plan: PhaseTwoPlanConfig = PHASE_TWO_PLAN,
+): HlbEntitlement {
+  const norm = normalizeHlb(hlb) || hlb;
   const fallback: HlbEntitlement = {
     trialUsed: 0,
-    trialLimit: PHASE_TWO_PLAN.trialHouseholdsPerHlb,
+    trialLimit: plan.trialHouseholdsPerHlb,
     paidCredits: 0,
+    paidCreditsUsed: 0,
+    packsPurchased: 0,
     paid: false,
+    paymentStatus: 'trial',
     updatedAt: nowIso(),
   };
-  return state.entitlements[hlb] ? { ...fallback, ...state.entitlements[hlb] } : fallback;
+  const existing = state.entitlements[norm] || state.entitlements[hlb];
+  return existing ? { ...fallback, ...existing } : fallback;
+}
+
+export function entitlementFromServer(record: any, fallback: HlbEntitlement): HlbEntitlement {
+  if (!record || typeof record !== 'object') return fallback;
+  return {
+    id: typeof record.id === 'string' ? record.id : fallback.id,
+    trialUsed: typeof record.trial_used === 'number' ? Math.max(record.trial_used, fallback.trialUsed) : fallback.trialUsed,
+    trialLimit: typeof record.trial_limit === 'number' ? record.trial_limit : fallback.trialLimit,
+    paidCredits: typeof record.paid_credits === 'number' ? record.paid_credits : fallback.paidCredits,
+    paidCreditsUsed: typeof record.paid_credits_used === 'number' ? record.paid_credits_used : (fallback.paidCreditsUsed ?? 0),
+    packsPurchased: typeof record.packs_purchased === 'number' ? record.packs_purchased : (fallback.packsPurchased ?? 0),
+    paid: Boolean(record.paid),
+    paymentStatus: typeof record.payment_status === 'string' ? record.payment_status : fallback.paymentStatus,
+    updatedAt: record.updated_at || fallback.updatedAt,
+  };
 }
 
 export function trialRemaining(entitlement: HlbEntitlement): number {
   return Math.max(0, entitlement.trialLimit - entitlement.trialUsed);
 }
 
+/** Shared free-household pool limit for the entire user account (across all 3 HLBs). */
+export function accountTrialLimit(plan: PhaseTwoPlanConfig = PHASE_TWO_PLAN): number {
+  return Math.max(0, plan.trialHouseholdsPerHlb);
+}
+
+/** Total free households already consumed across EVERY HLB on this user account. */
+export function accountTrialUsed(state: PhaseTwoState): number {
+  const seen = new Set<string>();
+  let total = 0;
+  for (const [rawHlb, ent] of Object.entries(state.entitlements)) {
+    const key = normalizeHlb(rawHlb) || rawHlb;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    total += Math.max(0, ent?.trialUsed ?? 0);
+  }
+  return total;
+}
+
+/** Remaining free households in the account's shared 10-household pool across all HLBs. */
+export function accountTrialRemaining(
+  state: PhaseTwoState,
+  plan: PhaseTwoPlanConfig = PHASE_TWO_PLAN,
+): number {
+  return Math.max(0, accountTrialLimit(plan) - accountTrialUsed(state));
+}
+
+/** Remaining free households usable on a specific HLB (0 when account pool is spent or HLB trial_limit is 0). */
+export function hlbAccountTrialRemaining(
+  state: PhaseTwoState,
+  hlb: string,
+  plan: PhaseTwoPlanConfig = PHASE_TWO_PLAN,
+): number {
+  const entitlement = getEntitlement(state, hlb, plan);
+  if (entitlement.trialLimit <= 0) return 0;
+  return accountTrialRemaining(state, plan);
+}
+
 export function canStartHousehold(entitlement: HlbEntitlement): boolean {
   return entitlement.paidCredits > 0 || trialRemaining(entitlement) > 0;
 }
 
-/** Each household scan covers up to ten member records. Existing records are
- * never truncated; this only prevents adding another member to a full house. */
-export function canAddMember(family: FamilyRecord): boolean {
-  return family.members.length < PHASE_TWO_PLAN.membersPerHousehold;
+/** Whether a new household can be started on `hlb` using the shared 10-free account pool or paid credits. */
+export function canStartHouseholdForAccount(
+  state: PhaseTwoState,
+  hlb: string,
+  plan: PhaseTwoPlanConfig = PHASE_TWO_PLAN,
+): boolean {
+  const entitlement = getEntitlement(state, hlb, plan);
+  return entitlement.paidCredits > 0 || hlbAccountTrialRemaining(state, hlb, plan) > 0;
 }
 
-/** Allocate one household to the trial first, then to the paid scan pack. */
+/** Each household covers up to `limit` distinct member records (default 10). Existing records are
+ * never truncated; this only prevents adding another member to a full house. */
+export function canAddMember(
+  family: FamilyRecord,
+  limit: number = PHASE_TWO_PLAN.membersPerHousehold,
+): boolean {
+  return family.members.length < limit;
+}
+
+/** Allocate one household from the account's shared 10-free pool first, then paid credits on `hlb`. */
+export function allocateHouseholdForAccount(
+  state: PhaseTwoState,
+  hlb: string,
+  plan: PhaseTwoPlanConfig = PHASE_TWO_PLAN,
+): {
+  entitlement: HlbEntitlement;
+  method: 'trial' | 'paid';
+  accountTrialUsed: number;
+  accountTrialRemaining: number;
+} | null {
+  const entitlement = getEntitlement(state, hlb, plan);
+  const usedBefore = accountTrialUsed(state);
+  const limit = accountTrialLimit(plan);
+
+  if (entitlement.trialLimit > 0 && usedBefore < limit) {
+    return {
+      entitlement: { ...entitlement, trialUsed: entitlement.trialUsed + 1, updatedAt: nowIso() },
+      method: 'trial',
+      accountTrialUsed: usedBefore + 1,
+      accountTrialRemaining: Math.max(0, limit - (usedBefore + 1)),
+    };
+  }
+  if (entitlement.paidCredits > 0) {
+    return {
+      entitlement: {
+        ...entitlement,
+        paidCredits: entitlement.paidCredits - 1,
+        paidCreditsUsed: (entitlement.paidCreditsUsed ?? 0) + 1,
+        updatedAt: nowIso(),
+      },
+      method: 'paid',
+      accountTrialUsed: usedBefore,
+      accountTrialRemaining: Math.max(0, limit - usedBefore),
+    };
+  }
+  return null;
+}
+
+/** Legacy per-entitlement allocator kept for unit-test compatibility. */
 export function allocateHousehold(entitlement: HlbEntitlement): { entitlement: HlbEntitlement; method: 'trial' | 'paid' } | null {
   if (trialRemaining(entitlement) > 0) {
     return {
@@ -468,30 +724,28 @@ export function allocateHousehold(entitlement: HlbEntitlement): { entitlement: H
   }
   if (entitlement.paidCredits > 0) {
     return {
-      entitlement: { ...entitlement, paidCredits: entitlement.paidCredits - 1, updatedAt: nowIso() },
+      entitlement: {
+        ...entitlement,
+        paidCredits: entitlement.paidCredits - 1,
+        paidCreditsUsed: (entitlement.paidCreditsUsed ?? 0) + 1,
+        updatedAt: nowIso(),
+      },
       method: 'paid',
     };
   }
   return null;
 }
 
+// Register order has ONE source of truth: orderMembersForRegister in family-tree.ts
+// (Head -> spouse -> children -> children-in-law -> grandchildren -> parents -> parents-in-law
+// -> grandparents -> siblings -> other relatives -> not related; age-desc inside each group).
+// This import closes a phase-two <-> family-tree ES-module cycle that is safe because neither
+// module reads the other's bindings at evaluation time (only inside function bodies) — see the
+// note at the top of family-tree.ts. It is placed here to keep this edit local to sortMembers.
+import { orderMembersForRegister } from './family-tree';
+
 export function sortMembers(members: FamilyMember[]): FamilyMember[] {
-  const relationRank = (member: FamilyMember): number => {
-    if (member.isHead) return 0;
-    const relation = (member.fields.relationToHead || '').toLowerCase();
-    if (relation.includes('spouse') || relation.includes('पति') || relation.includes('पत्नी')) return 1;
-    if (relation.includes('son') || relation.includes('daughter') || relation.includes('पुत्र') || relation.includes('पुत्री') || relation.includes('grandchild')) return 2;
-    if (relation.includes('father') || relation.includes('mother') || relation.includes('पिता') || relation.includes('माता')) return 3;
-    if (relation.includes('brother') || relation.includes('sister') || relation.includes('भाई') || relation.includes('बहन')) return 4;
-    return 5;
-  };
-  return [...members].sort((a, b) => {
-    const rank = relationRank(a) - relationRank(b);
-    if (rank !== 0) return rank;
-    const ageA = Number(memberAge(a)) || -1;
-    const ageB = Number(memberAge(b)) || -1;
-    return ageB - ageA || memberName(a).localeCompare(memberName(b));
-  });
+  return orderMembersForRegister(members);
 }
 
 export function familyHead(family: FamilyRecord): FamilyMember | undefined {
@@ -538,12 +792,21 @@ export function organiseRawDetails(raw: string): { fields: Record<string, string
     suggestions.push({ key, label: definition?.english || key, value, confidence });
   };
 
+  const isHeaderNoise = (value: string): boolean => {
+    const v = value.trim();
+    if (!v) return true;
+    return /^(?:of\s+parents|permanent\s+address|address\s+of\s+parents|time\s+of\s+birth|at\s+the\s+time|date\s+of\s+(?:birth|registration|issue)|place\s+of\s+birth|name\s+of\s+(?:mother|father)|aadhaar\s+number\s+of|registration\s+number|remarks\s*\(if\s+any\))\b/i.test(v);
+  };
+
   const labelled = (labels: string[]): string => {
     for (const label of labels) {
       const escapedLabel = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const expression = new RegExp(`(?:^|\\n|\\b)${escapedLabel}(?![A-Za-z])\\s*[:\\-]?\\s*([^\\n\\r]+)`, 'i');
       const match = text.match(expression);
-      if (match?.[1]?.trim()) return match[1].trim().replace(/[.,;]+$/, '');
+      if (!match?.[1]?.trim()) continue;
+      // Stop at wide multi-column gaps (3+ spaces) or pipe delimiters so right-column labels don't bleed in.
+      const colValue = match[1].split(/\s{3,}|\s*\|\s*/)[0].trim().replace(/[.,;]+$/, '');
+      if (colValue && !isHeaderNoise(colValue)) return colValue;
     }
     return '';
   };

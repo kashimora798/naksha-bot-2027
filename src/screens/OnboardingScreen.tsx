@@ -146,9 +146,8 @@ export default function OnboardingScreen({ user, onComplete }: Props) {
               </div>
               <h1 className="text-3xl font-bold font-public-sans text-slate-800 mb-4">Welcome to NakshaBot!</h1>
               <p className="text-slate-600 mb-6 text-lg leading-relaxed">
-                We are building the smartest digital assistant for Census mapping and surveys. 
-                Our mission is to help enumerators effortlessly generate block maps, number houses, 
-                and conduct live surveys with precision.
+                Keep your family's details in one place, sort them, and see them as a family tree.
+                You can draw and print maps here too.
               </p>
               <button 
                 onClick={() => setCurrentStep(2)}
@@ -164,7 +163,7 @@ export default function OnboardingScreen({ user, onComplete }: Props) {
             <div className="animate-in fade-in slide-in-from-right-8 duration-500">
               <button onClick={() => setCurrentStep(1)} className="text-slate-400 hover:text-slate-600 font-bold text-sm mb-4">← Back</button>
               <h2 className="text-2xl font-bold font-public-sans text-slate-800 mb-2">Tell us about yourself</h2>
-              <p className="text-slate-500 mb-8">This helps us personalize your mapping experience.</p>
+              <p className="text-slate-500 mb-8">This helps us set up your account.</p>
               
               <div className="space-y-5">
                 <div>
@@ -173,7 +172,7 @@ export default function OnboardingScreen({ user, onComplete }: Props) {
                 </div>
                 <div>
                   <label className="block text-sm font-semibold text-slate-700 mb-2">Profession / Role</label>
-                  <input type="text" value={profession} onChange={e => setProfession(e.target.value)} className="w-full bg-slate-50 border border-slate-200 p-4 rounded-xl outline-none focus:ring-2 focus:ring-orange-500" placeholder="e.g. Enumerator, Supervisor..." />
+                  <input type="text" value={profession} onChange={e => setProfession(e.target.value)} className="w-full bg-slate-50 border border-slate-200 p-4 rounded-xl outline-none focus:ring-2 focus:ring-orange-500" placeholder="e.g. Teacher, Farmer, Enumerator..." />
                 </div>
                 <div>
                   <label className="block text-sm font-semibold text-slate-700 mb-2">Mobile Number *</label>
@@ -217,15 +216,15 @@ export default function OnboardingScreen({ user, onComplete }: Props) {
           {currentStep === 3 && (
             <div className="animate-in fade-in slide-in-from-right-8 duration-500">
               <button onClick={() => setCurrentStep(2)} className="text-slate-400 hover:text-slate-600 font-bold text-sm mb-4">← Back</button>
-              <h2 className="text-2xl font-bold font-public-sans text-slate-800 mb-2">Your Working Area</h2>
-              <p className="text-slate-500 mb-4 text-sm">Set up your default HLB so you can create maps instantly next time. <span className="text-slate-400">(Optional — you can add it later.)</span></p>
+              <h2 className="text-2xl font-bold font-public-sans text-slate-800 mb-2">Do you make maps?</h2>
+              <p className="text-slate-500 mb-4 text-sm">Only for people who draw HLB maps. <span className="text-slate-400">(Optional — you can add it later.)</span></p>
 
               <div className="flex gap-3 mb-3">
                 <button onClick={() => setHlbMode(m => m === 'sms' ? null : 'sms')} className={`flex-1 py-3 rounded-xl border-2 font-bold text-sm transition-all ${hlbMode === 'sms' ? 'border-orange-500 bg-orange-50 text-orange-700' : 'border-slate-200 text-slate-500 hover:bg-slate-50'}`}>💬 Paste SMS</button>
                 <button onClick={() => setHlbMode(m => m === 'manual' ? null : 'manual')} className={`flex-1 py-3 rounded-xl border-2 font-bold text-sm transition-all ${hlbMode === 'manual' ? 'border-orange-500 bg-orange-50 text-orange-700' : 'border-slate-200 text-slate-500 hover:bg-slate-50'}`}>✍️ Enter Manually</button>
               </div>
               {!hlbMode && (
-                <p className="text-xs text-slate-400 mb-6">No HLB yet? Just leave this and press <strong>Complete Setup</strong> — you can add it anytime from your Profile.</p>
+                <p className="text-xs text-slate-400 mb-6">No HLB, or not making maps? Leave this and press <strong>Complete Setup</strong> — you can add it anytime from your Profile.</p>
               )}
               {hlbMode && <div className="mb-6" />}
 

@@ -1135,7 +1135,7 @@ export function downloadEncryptedBackupFile(envelope: VaultBackupEnvelope, hlb?:
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = `nakshabot-phase2-vault${hlb ? `-hlb-${hlb}` : ''}-${new Date().toISOString().slice(0, 10)}.nakshavault.json`;
+  anchor.download = `nakshabot-backup${hlb ? `-folder-${hlb}` : ''}-${new Date().toISOString().slice(0, 10)}.nakshavault.json`;
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();

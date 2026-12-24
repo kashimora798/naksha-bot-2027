@@ -68,6 +68,7 @@ import {
   createAutoVaultWithRecoveryKey,
   createEncryptedVault,
   deleteEncryptedVault,
+  vaultUserScope,
   downloadEncryptedBackupFile,
   hasEncryptedVault,
   openVaultWithDeviceKey,
@@ -92,7 +93,7 @@ import {
   restoreEncryptedHlbBackupBytes,
   wipeHlbFromState,
 } from '../lib/phase-two-export';
-import { terminateOcrWorkerPool } from '../lib/phase-two-ocr';
+import { cleanUpPages, deleteAllPages, deleteFamilyPages, deleteHlbPages } from '../lib/scan/page-store';
 
 export interface DashboardProject {
   id: string;
@@ -479,6 +480,13 @@ export default function PhaseTwoDashboard({
     setHlbSelections(updated);
   };
 
+  // Scanned photos follow their family: when a family or person is deleted or expires, so do its photos.
+  useEffect(() => {
+    const session = vaultSessionRef.current;
+    if (vaultStatus !== 'unlocked' || !session) return;
+    void cleanUpPages(session.userScope, phaseState.families, session.retentionDays).catch(err => console.warn('Photo clean-up failed', err));
+  }, [vaultStatus, phaseState.families]);
+
   const persistToVault = (next: PhaseTwoState) => {
     const session = vaultSessionRef.current;
     if (!session) return;
@@ -607,7 +615,7 @@ export default function PhaseTwoDashboard({
         setPendingOrderId(null);
         writePendingOrderId(null);
         const granted = typeof data.householdsGranted === 'number' ? data.householdsGranted : plan.householdScans;
-        setPaymentMessage(`Payment confirmed · ${granted} household scans are ready for HLB ${verifiedHlb}.`);
+        setPaymentMessage(`Payment confirmed · ${granted} household scans are ready for folder ${verifiedHlb}.`);
         if (params.clearUrl) window.history.replaceState({}, document.title, window.location.pathname);
         return;
       }
@@ -958,7 +966,6 @@ export default function PhaseTwoDashboard({
   };
 
   const handleLockVault = () => {
-    void terminateOcrWorkerPool();
     vaultSessionRef.current = null;
     setPhaseState(emptyPhaseTwoState());
     setWorkspaceOpen(false);
@@ -990,6 +997,8 @@ export default function PhaseTwoDashboard({
     setVaultBusy(true);
     setVaultError('');
     try {
+      // Photos first: without the vault's key they could never be opened again.
+      await deleteAllPages(vaultUserScope(user?.id));
       await deleteEncryptedVault(user?.id);
       clearPhaseTwoState(user?.id);
       vaultSessionRef.current = null;
@@ -1060,7 +1069,7 @@ export default function PhaseTwoDashboard({
         .eq('hlb', activeHlb);
     }
     setWorkspaceOpen(false);
-    setVaultNotice(`Consent revoked for HLB ${activeHlb}. Re-confirm consent before opening this HLB again.`);
+    setVaultNotice(`Consent revoked for folder ${activeHlb}. Re-confirm consent before opening this folder again.`);
   };
 
   const syncHlbQueryParam = (hlb: string) => {
@@ -1090,7 +1099,7 @@ export default function PhaseTwoDashboard({
     const allocating = !sampleEdit && (isNew || Boolean(family.isSample)) && (!existing || Boolean(existing.isSample));
     const allocation = allocating ? allocateHouseholdForAccount(phaseState, familyHlb, plan) : null;
     if (allocating && !allocation) {
-      return { ok: false, error: `Your ${sharedTrialLimit} free households across all ${MAX_HLBS_PER_ACCOUNT} HLBs and paid credits for HLB ${familyHlb} are used up. Buy the ${priceLabel} pack to continue.` };
+      return { ok: false, error: `Your ${sharedTrialLimit} free households across all ${MAX_HLBS_PER_ACCOUNT} folders and paid credits for folder ${familyHlb} are used up. Buy the ${priceLabel} pack to continue.` };
     }
     const normalized: FamilyRecord = sanitizeFamilyForStorage(
       family.isSample && !sampleEdit ? {
@@ -1136,7 +1145,7 @@ export default function PhaseTwoDashboard({
                 }
                 : prev.entitlements,
             }));
-            setPaymentMessage(`Your ${sharedTrialLimit} free households across all ${MAX_HLBS_PER_ACCOUNT} HLBs are already used on another device. Buy the ${priceLabel} pack for HLB ${familyHlb} to continue.`);
+            setPaymentMessage(`Your ${sharedTrialLimit} free households across all ${MAX_HLBS_PER_ACCOUNT} folders are already used on another device. Buy the ${priceLabel} pack for folder ${familyHlb} to continue.`);
             setPlanOpen(true);
             return;
           }
@@ -1251,7 +1260,7 @@ export default function PhaseTwoDashboard({
     const q = searchQuery.trim().toLowerCase();
     if (!q) return hlbRows;
     return hlbRows.filter(row =>
-      row.hlb.toLowerCase().includes(q.replace(/^hlb\s*/, '')) ||
+      row.hlb.toLowerCase().includes(q.replace(/^(hlb|folder)\s*/, '')) ||
       row.title.toLowerCase().includes(q) ||
       row.location.toLowerCase().includes(q),
     );
@@ -1260,7 +1269,7 @@ export default function PhaseTwoDashboard({
   const draftsWithoutHlb = hlbRegistry.allGroups.filter(group => !group.isValidHlb && group.selectionStatus === 'active').length;
 
   const submitAddHlb = () => {
-    const result = checkCanAddHlb(ownedKeys, addHlbInput);
+    const result = checkCanAddHlb(ownedKeys, addHlbInput.replace(/^\s*folder[\s#:-]*/i, ''));
     if (!result.ok) {
       setAddHlbError(result.reason);
       return;
@@ -1353,7 +1362,7 @@ export default function PhaseTwoDashboard({
     );
     downloadEncryptedHlbZipBackup(zipResult);
     setVaultNotice(
-      `Encrypted HLB ${activeHlb} backup (.zip) downloaded (${zipResult.manifest.householdCount} household${zipResult.manifest.householdCount === 1 ? '' : 's'}).`,
+      `Encrypted backup of folder ${activeHlb} (.zip) downloaded (${zipResult.manifest.householdCount} household${zipResult.manifest.householdCount === 1 ? '' : 's'}).`,
     );
   };
 
@@ -1371,12 +1380,13 @@ export default function PhaseTwoDashboard({
       ...phaseState,
       families: phaseState.families.filter(item => item.id !== familyId),
     });
+    void deleteFamilyPages(vaultSessionRef.current.userScope, familyId).catch(err => console.warn('Could not delete scanned photos', err));
   };
 
   const handleConfirmWipeHlb = async () => {
     const session = vaultSessionRef.current;
     if (!session) {
-      setHlbWipeError('Unlock your encrypted vault before wiping HLB records.');
+      setHlbWipeError('Unlock your encrypted vault before deleting records.');
       return;
     }
     setHlbWipeBusy(true);
@@ -1386,6 +1396,7 @@ export default function PhaseTwoDashboard({
       const saved = await saveEncryptedVaultState(session, nextState, policyGate.sensitiveIdRetentionAuthorized);
       vaultSessionRef.current = saved.session;
       setPhaseState(saved.state);
+      await deleteHlbPages(session.userScope, activeHlb);
 
       let remoteSummary = '';
       if (user?.id) {
@@ -1416,10 +1427,10 @@ export default function PhaseTwoDashboard({
       setHlbWipeOpen(false);
       setWorkspaceOpen(false);
       setVaultNotice(
-        `Wiped HLB ${stats.hlb}: removed ${stats.removedHouseholds} household${stats.removedHouseholds === 1 ? '' : 's'}, ${stats.removedMembers} member${stats.removedMembers === 1 ? '' : 's'}, and ${stats.removedDocuments} document${stats.removedDocuments === 1 ? '' : 's'}.${remoteSummary}`,
+        `Folder ${stats.hlb} cleared: removed ${stats.removedHouseholds} household${stats.removedHouseholds === 1 ? '' : 's'}, ${stats.removedMembers} member${stats.removedMembers === 1 ? '' : 's'}, and ${stats.removedDocuments} document${stats.removedDocuments === 1 ? '' : 's'}.${remoteSummary}`,
       );
     } catch (caught) {
-      setHlbWipeError(caught instanceof Error ? caught.message : 'Could not wipe HLB data.');
+      setHlbWipeError(caught instanceof Error ? caught.message : 'Could not delete the records.');
     } finally {
       setHlbWipeBusy(false);
     }
@@ -1453,6 +1464,7 @@ export default function PhaseTwoDashboard({
           maxMembersPerHousehold={plan.membersPerHousehold}
           realScansEnabled={policyGate.realScansEnabled}
           sensitiveIdRetentionAuthorized={policyGate.sensitiveIdRetentionAuthorized}
+          vaultKey={vaultSessionRef.current}
           onBack={() => setWorkspaceOpen(false)}
           onSaveFamily={saveFamily}
           onDeleteFamily={handleDeleteFamily}
@@ -1497,7 +1509,7 @@ export default function PhaseTwoDashboard({
               {firstName ? `Namaste, ${firstName}` : 'Namaste'}
             </h1>
             <p className="mt-1 text-[15px] text-[var(--color-ink-secondary)]">
-              {user?.id ? 'Choose your HLB and start work. · अपना HLB चुनें और काम शुरू करें।' : 'Sign in to start your HLB work.'}
+              {user?.id ? 'Open a folder to add or see family details. · फ़ोल्डर खोलें और परिवार की जानकारी देखें या जोड़ें।' : 'Keep your family’s details in one place. · अपने परिवार की जानकारी एक ही जगह रखें।'}
             </p>
 
             {paymentMessage && (
@@ -1520,9 +1532,9 @@ export default function PhaseTwoDashboard({
 
             {!user?.id ? (
               <section className="mt-6 rounded-[var(--radius-xl)] border border-[var(--color-hairline)] bg-[var(--color-surface)] p-6 text-center shadow-sm">
-                <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[var(--color-accent-tint)] text-[var(--color-accent)]"><Icon name="hlb" size={28} /></span>
-                <h2 className="mt-4 text-lg font-bold">Your HLBs will appear here</h2>
-                <p className="mt-1 text-sm text-[var(--color-ink-secondary)]">Make the map and fill family details for each HLB.</p>
+                <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[var(--color-accent-tint)] text-[var(--color-accent)]"><Icon name="tree" size={28} /></span>
+                <h2 className="mt-4 text-lg font-bold">Sort your data. See your family tree.</h2>
+                <p className="mt-1 text-sm text-[var(--color-ink-secondary)]">Add each person once. NakshaBot arranges them by relation and age, shows the family as a tree, and saves it as a PDF.</p>
                 <div className="mt-5 flex flex-col gap-2 sm:flex-row sm:justify-center">
                   <Button size="lg" onClick={() => navigate(signInHref)}>Sign in</Button>
                   {onDemoMap && <Button size="lg" variant="tinted" onClick={onDemoMap}>Try a demo map</Button>}
@@ -1532,15 +1544,15 @@ export default function PhaseTwoDashboard({
               <>
                 <div className="mt-6 flex items-center justify-between gap-3">
                   <h2 className="text-base font-bold">
-                    Your HLBs <span className="font-semibold text-[var(--color-ink-tertiary)]">{ownedKeys.length}/{MAX_HLBS_PER_ACCOUNT}</span>
+                    Your folders <span className="font-semibold text-[var(--color-ink-tertiary)]">{ownedKeys.length}/{MAX_HLBS_PER_ACCOUNT}</span>
                   </h2>
                   <Button
                     size="sm"
                     variant={hlbRows.length === 0 ? 'filled' : 'tinted'}
-                    onClick={() => { setAddHlbError(atHlbLimit ? `You can work on up to ${MAX_HLBS_PER_ACCOUNT} HLBs.` : ''); setAddHlbOpen(true); }}
+                    onClick={() => { setAddHlbError(atHlbLimit ? `You can have up to ${MAX_HLBS_PER_ACCOUNT} folders.` : ''); setAddHlbOpen(true); }}
                     icon={<Icon name="plus" size={16} />}
                   >
-                    Add HLB
+                    Add folder
                   </Button>
                 </div>
 
@@ -1550,7 +1562,7 @@ export default function PhaseTwoDashboard({
                     <input
                       value={searchQuery}
                       onChange={event => setSearchQuery(event.target.value)}
-                      placeholder="Find HLB number or place"
+                      placeholder="Find a folder number or place"
                       className="min-w-0 flex-1 bg-transparent text-[15px] outline-none"
                       inputMode="search"
                     />
@@ -1559,15 +1571,15 @@ export default function PhaseTwoDashboard({
 
                 <div className="mt-3 space-y-3">
                   {loadingProjects && hlbRows.length === 0 ? (
-                    <div className="rounded-[var(--radius-xl)] border border-[var(--color-hairline)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink-secondary)]">Loading your HLBs…</div>
+                    <div className="rounded-[var(--radius-xl)] border border-[var(--color-hairline)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink-secondary)]">Loading your folders…</div>
                   ) : hlbRows.length === 0 ? (
                     <div className="rounded-[var(--radius-xl)] border border-dashed border-[var(--color-hairline)] bg-[var(--color-surface)] p-6 text-center">
-                      <p className="text-base font-bold">No HLB yet</p>
-                      <p className="mt-1 text-sm text-[var(--color-ink-secondary)]">Add the HLB number from your assignment to begin.</p>
-                      <Button className="mt-4" size="lg" onClick={() => { setAddHlbError(''); setAddHlbOpen(true); }} icon={<Icon name="plus" size={18} />}>Add HLB</Button>
+                      <p className="text-base font-bold">No folder yet</p>
+                      <p className="mt-1 text-sm text-[var(--color-ink-secondary)]">A folder keeps related families together. Add one to begin.</p>
+                      <Button className="mt-4" size="lg" onClick={() => { setAddHlbError(''); setAddHlbOpen(true); }} icon={<Icon name="plus" size={18} />}>Add folder</Button>
                     </div>
                   ) : visibleRows.length === 0 ? (
-                    <p className="rounded-[var(--radius-md)] bg-[var(--color-surface-2)] p-4 text-sm text-[var(--color-ink-secondary)]">No HLB matches “{searchQuery}”.</p>
+                    <p className="rounded-[var(--radius-md)] bg-[var(--color-surface-2)] p-4 text-sm text-[var(--color-ink-secondary)]">No folder matches “{searchQuery}”.</p>
                   ) : (
                     visibleRows.map(row => (
                       <HlbCard
@@ -1583,7 +1595,7 @@ export default function PhaseTwoDashboard({
 
                 {draftsWithoutHlb > 0 && (
                   <button type="button" onClick={() => setHlbCleanupOpen(true)} className="mt-4 text-sm font-semibold text-[var(--color-ink-secondary)] underline underline-offset-4">
-                    {draftsWithoutHlb} map draft{draftsWithoutHlb === 1 ? '' : 's'} without an HLB number
+                    {draftsWithoutHlb} map draft{draftsWithoutHlb === 1 ? '' : 's'} without a number
                   </button>
                 )}
               </>
@@ -1592,34 +1604,34 @@ export default function PhaseTwoDashboard({
         </div>
       )}
 
-      {/* Add HLB */}
-      <Sheet open={addHlbOpen} onClose={() => setAddHlbOpen(false)} title="Add HLB" maxWidth="sm">
+      {/* Add folder (stored under its HLB key) */}
+      <Sheet open={addHlbOpen} onClose={() => setAddHlbOpen(false)} title="Add folder" maxWidth="sm">
         <div className="space-y-4">
           {atHlbLimit ? (
             <p className="rounded-[var(--radius-md)] bg-amber-50 p-3 text-sm leading-relaxed text-amber-900">
-              You already have {ownedKeys.length} HLBs. Each account can work on up to {MAX_HLBS_PER_ACCOUNT} HLBs with {sharedTrialLimit} free households total ({sharedTrialLeft} left). Open one of your HLBs instead.
+              You already have {ownedKeys.length} folders. Each account can have up to {MAX_HLBS_PER_ACCOUNT} folders with {sharedTrialLimit} free households total ({sharedTrialLeft} left). Open one of your folders instead.
             </p>
           ) : (
             <p className="text-sm text-[var(--color-ink-secondary)]">
-              Type the HLB number from your assignment. You can add {MAX_HLBS_PER_ACCOUNT - ownedKeys.length} more.
+              Choose any number, for example 1. If you made a map here, use its HLB number to keep both together. You can add {MAX_HLBS_PER_ACCOUNT - ownedKeys.length} more.
             </p>
           )}
           <input
             value={addHlbInput}
             onChange={event => { setAddHlbInput(event.target.value); setAddHlbError(''); }}
             onKeyDown={event => { if (event.key === 'Enter') submitAddHlb(); }}
-            placeholder="e.g. 0042"
+            placeholder="e.g. 1"
             inputMode="numeric"
             autoFocus
             className="phase2-field min-h-14 w-full rounded-[var(--radius-md)] border bg-[var(--color-surface)] px-4 text-center text-2xl font-bold tracking-widest outline-none focus:ring-2 focus:ring-[var(--color-accent)]"
           />
           {addHlbError && <p className="text-sm font-semibold text-[var(--color-danger)]">{addHlbError}</p>}
-          <Button fullWidth size="lg" onClick={submitAddHlb}>Add HLB</Button>
+          <Button fullWidth size="lg" onClick={submitAddHlb}>Add folder</Button>
         </div>
       </Sheet>
 
       {/* How to make a map for an HLB that has none yet */}
-      <Sheet open={Boolean(mapChooserHlb)} onClose={() => setMapChooserHlb(null)} title={`Make map · HLB ${mapChooserHlb || ''}`} maxWidth="sm">
+      <Sheet open={Boolean(mapChooserHlb)} onClose={() => setMapChooserHlb(null)} title={`Make map · Folder ${mapChooserHlb || ''}`} maxWidth="sm">
         {mapChooserHlb && (
           <div className="space-y-2.5">
             <ChoiceButton icon="map" title="Draw on the map" detail="Recommended · नक्शे पर बनाएं" onClick={() => startNewMap(mapChooserHlb, 'draw')} primary />
@@ -1647,7 +1659,7 @@ export default function PhaseTwoDashboard({
           <div className="mb-3 flex items-center gap-3 rounded-[var(--radius-lg)] bg-[var(--color-surface-2)] p-3">
             <Avatar name={displayName || 'You'} large />
             <div className="min-w-0">
-              <p className="truncate text-base font-bold">{displayName || 'Enumerator'}</p>
+              <p className="truncate text-base font-bold">{displayName || 'You'}</p>
               <p className="truncate text-sm text-[var(--color-ink-secondary)]">{user?.email}</p>
             </div>
           </div>
@@ -1767,7 +1779,7 @@ function HlbCard({ row, highlighted, onMap, onFamilies }: { row: HlbRow; highlig
     <article className={`rounded-[var(--radius-xl)] border bg-[var(--color-surface)] p-4 shadow-sm ${highlighted ? 'border-[var(--color-accent)]' : 'border-[var(--color-hairline)]'}`}>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-2xl font-black tracking-tight">HLB {row.hlb}</p>
+          <p className="text-2xl font-black tracking-tight">Folder {row.hlb}</p>
           {(row.title || row.location) && (
             <p className="mt-0.5 truncate text-sm text-[var(--color-ink-secondary)]">{[row.title, row.location].filter(Boolean).join(' · ')}</p>
           )}

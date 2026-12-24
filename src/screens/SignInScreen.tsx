@@ -74,7 +74,7 @@ export default function SignInScreen() {
           Sign in to NakshaBot
         </h2>
         <p className="mt-2 text-center text-sm text-slate-600">
-          Enumerator Mapping &amp; Household Arrangement Tool
+          Your family details and maps, in one place
         </p>
       </div>
 

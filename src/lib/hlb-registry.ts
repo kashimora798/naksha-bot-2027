@@ -539,13 +539,13 @@ export function checkCanAddHlb(
 ): { ok: true; hlb: string; isExisting: boolean } | { ok: false; reason: string } {
   const hlb = normalizeHlb(rawHlb);
   if (!isValidHlbCode(rawHlb)) {
-    return { ok: false, reason: 'Enter the HLB number from your assignment, e.g. 0042.' };
+    return { ok: false, reason: 'Enter a folder number, for example 1.' };
   }
   if (ownedKeys.includes(hlb)) return { ok: true, hlb, isExisting: true };
   if (ownedKeys.length >= limit) {
     return {
       ok: false,
-      reason: `You can work on up to ${limit} HLBs. Open one of your HLBs below instead.`,
+      reason: `You can have up to ${limit} folders. Open one of your folders below instead.`,
     };
   }
   return { ok: true, hlb, isExisting: false };

@@ -58,13 +58,13 @@ export default function PlanSheet({
         : `Pay ${priceLabel} securely`;
 
   return (
-    <Sheet open={open} onClose={onClose} title="Phase 2 plans" maxWidth="lg" className="phase2-sheet" panelClassName="phase2-sheet-panel" closeIcon={<Icon name="close" size={18} />}>
+    <Sheet open={open} onClose={onClose} title="Plans" maxWidth="lg" className="phase2-sheet" panelClassName="phase2-sheet-panel" closeIcon={<Icon name="close" size={18} />}>
       <div className="phase2-sheet-content space-y-5">
         <div className="phase2-plan-hero rounded-[var(--radius-xl)] p-5">
           <div className="flex items-start justify-between gap-3">
             <div>
               <p className="text-[10px] font-bold uppercase tracking-widest text-[var(--color-accent)]">
-                {plan.displayName} · HLB {hlb}
+                {plan.displayName} · Folder {hlb}
               </p>
               <div className="mt-2 flex items-end gap-1">
                 <span className="text-4xl font-extrabold tracking-[-0.04em]">{priceLabel}</span>
@@ -73,7 +73,7 @@ export default function PlanSheet({
             </div>
             <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-[var(--color-accent)] shadow-sm"><Icon name="plan" size={21} /></span>
           </div>
-          <p className="mt-3 text-sm font-semibold">{plan.householdScans} households, organised for HLB {hlb}</p>
+          <p className="mt-3 text-sm font-semibold">{plan.householdScans} households, organised in folder {hlb}</p>
           <p className="mt-1 text-xs leading-relaxed text-[var(--color-ink-secondary)]">
             1 household credit covers up to {plan.membersPerHousehold} distinct people (even if you scan multiple documents per person). Top-up packs add +{plan.householdScans} households anytime.
           </p>
@@ -82,7 +82,7 @@ export default function PlanSheet({
         <div className="grid grid-cols-2 gap-3">
           <div className="phase2-panel p-4">
             <p className="text-2xl font-extrabold tracking-[-0.04em] text-[var(--color-ink)]">{sharedLimit}</p>
-            <p className="mt-1 text-xs font-semibold text-[var(--color-ink-secondary)]">free households total (all 3 HLBs)</p>
+            <p className="mt-1 text-xs font-semibold text-[var(--color-ink-secondary)]">free households total (all 3 folders)</p>
             <p className="mt-2 text-[10px] leading-relaxed text-[var(--color-ink-tertiary)]">{freeLeft} remaining</p>
           </div>
           <div className="phase2-panel p-4">
@@ -95,9 +95,9 @@ export default function PlanSheet({
         </div>
 
         <div className="space-y-3">
-          <PlanPoint icon="scan" title="Scan and arrange information" text="Turn document images into reviewable family member drafts. Phase 2 arranges information and does not verify identity or documents." />
-          <PlanPoint icon="shield" title="Accountable records" text="Keep edits and save history attached to the selected HLB with server-confirmed scan credits." />
-          <PlanPoint icon="users" title="A clear family tree" text="See the head first, then relatives in relationship and age order." />
+          <PlanPoint icon="scan" title="Scan and arrange information" text="Turn document images into reviewable family member drafts. NakshaBot arranges information and does not verify identity or documents." />
+          <PlanPoint icon="shield" title="Accountable records" text="Keep edits and save history attached to the selected folder with server-confirmed scan credits." />
+          <PlanPoint icon="users" title="A clear family tree" text="See everyone by generation or by age, with the head of the family marked." />
         </div>
 
         {message && <p role="status" className="rounded-[var(--radius-md)] bg-amber-50 p-3 text-xs leading-relaxed text-amber-800">{message}</p>}

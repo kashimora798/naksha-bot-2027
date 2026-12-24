@@ -1,6 +1,5 @@
 import {
   ALL_MEMBER_FIELDS,
-  organiseRawDetails,
   parseDate,
   type DetailSuggestion,
 } from './phase-two';
@@ -17,7 +16,9 @@ export type DocumentType =
   | 'birth_certificate'
   | 'driving_licence'
   | 'passport'
+  | 'pan_card'
   | 'marksheet'
+  | 'bank_passbook'
   | 'utility_bill'
   | 'other';
 
@@ -30,7 +31,9 @@ export const DOCUMENT_TYPE_LABELS: Record<DocumentType, string> = {
   birth_certificate: 'Birth Certificate',
   driving_licence: 'Driving Licence',
   passport: 'Passport',
+  pan_card: 'PAN Card',
   marksheet: 'Marksheet / Certificate',
+  bank_passbook: 'Bank Passbook',
   utility_bill: 'Address / Utility Proof',
   other: 'Other Document',
 };
@@ -50,81 +53,8 @@ export interface ParsedDocumentResult {
   extractedText: string;
   warnings: string[];
   detectedCodes?: DetectedCode[];
-}
-
-/**
- * Classifies an Indian household document from OCR text or structured payload.
- * Phase 2 classifies documents solely to organize editable drafts — never for verification.
- */
-export function classifyDocument(
-  rawText: string,
-  hint?: DocumentType,
-): { type: DocumentType; confidence: 'high' | 'medium' | 'low' } {
-  if (hint && hint !== 'other') {
-    return { type: hint, confidence: 'high' };
-  }
-  const text = rawText || '';
-  const lower = text.toLowerCase();
-
-  // Specific document headers MUST run before generic "aadhaar" because birth certificates,
-  // ration cards, and forms often contain a field labeled "Aadhaar number of father/mother".
-  if (
-    /unique identification authority|uidai|mera aadhaar|मेरा आधार|printletterbarcodedata/i.test(text)
-  ) {
-    return { type: 'aadhaar', confidence: 'high' };
-  }
-
-  if (
-    /birth\s*certificate|certificate\s*of\s*birth|जन्म\s*प्रमाण[\s-]*पत्र|registration\s*of\s*births|registration\s*of\s*bikths|जन्म\s*और\s*मृत्यु\s*रजिस्ट्रीकरण/i.test(text)
-  ) {
-    return { type: 'birth_certificate', confidence: 'high' };
-  }
-
-  if (
-    /election commission of india|भारत निर्वाचन आयोग|electors photo identity|epic\s*(?:no|number)|voter\s*id|मतदाता\s*पहचान/i.test(text)
-    || /\b[A-Z]{3}\d{7}\b/.test(text)
-  ) {
-    return { type: 'voter_id', confidence: 'high' };
-  }
-
-  if (
-    /passport\b|republic of india.*passport|भारत गणराज्य.*पासपोर्ट|P<IND/i.test(text)
-  ) {
-    return { type: 'passport', confidence: 'high' };
-  }
-
-  if (
-    /driving\s*licen[cs]e|motor vehicles|transport department|ड्राइविंग\s*लाइसेंस|\bdl\s*no/i.test(text)
-  ) {
-    return { type: 'driving_licence', confidence: 'high' };
-  }
-
-  if (
-    /ration\s*card|food\s*(?:and|&)\s*civil\s*supplies|राशन\s*कार्ड|अंत्योदय|antyodaya|nfsa|bpl\s*card|apl\s*card/i.test(text)
-  ) {
-    return { type: 'ration_card', confidence: 'high' };
-  }
-
-  if (
-    /marksheet|marks\s*statement|board\s*of\s*(?:secondary|high\s*school)|cbse|icse|university|अंकपत्र|प्रमाण\s*पत्र.*परीक्षा|intermediate|matriculation/i.test(text)
-  ) {
-    return { type: 'marksheet', confidence: 'medium' };
-  }
-
-  if (
-    /electricity\s*bill|water\s*bill|gas\s*(?:bill|connection)|lpg|consumer\s*no|बिजली\s*बिल|municipal\s*tax|house\s*tax/i.test(lower)
-  ) {
-    return { type: 'utility_bill', confidence: 'medium' };
-  }
-
-  if (
-    /आधार\s*(?:संख्या|नंबर)?|\baadhaar\b/i.test(text)
-    || /\b\d{4}\s\d{4}\s\d{4}\b/.test(text)
-  ) {
-    return { type: 'aadhaar', confidence: 'high' };
-  }
-
-  return { type: 'other', confidence: 'low' };
+  /** "C/O" name. The card does not say how this person is related. */
+  careOf?: string;
 }
 
 function buildSuggestions(
@@ -165,21 +95,22 @@ function normalizeGenderCode(raw: string): string {
   return '';
 }
 
-function applyCareOfFields(careOf: string, fields: Record<string, string>): void {
+/** Reads S/O, D/O and W/O. Returns the name when only "C/O" is printed, because that states no relation. */
+function applyCareOfFields(careOf: string, fields: Record<string, string>): string | undefined {
   const cleaned = careOf.trim();
-  if (!cleaned) return;
+  if (!cleaned) return undefined;
   const wifeMatch = cleaned.match(/^(?:W\/O|Wife of|पत्नी)\s*[:\-.]?\s*(.+)$/i);
   if (wifeMatch?.[1]) {
     fields.spouseName = wifeMatch[1].trim();
     if (!fields.maritalStatus) fields.maritalStatus = 'Currently married';
-    return;
+    return undefined;
   }
-  const childMatch = cleaned.match(/^(?:S\/O|D\/O|Son of|Daughter of|C\/O|Care of|पुत्र|पुत्री|पिता)\s*[:\-.]?\s*(.+)$/i);
+  const childMatch = cleaned.match(/^(?:S\/O|D\/O|Son of|Daughter of|पुत्र|पुत्री|पिता)\s*[:\-.]?\s*(.+)$/i);
   if (childMatch?.[1]) {
     fields.fatherDetails = childMatch[1].trim();
-    return;
+    return undefined;
   }
-  fields.fatherDetails = cleaned;
+  return cleaned.replace(/^(?:C\/O|Care of)\s*[:\-.]?\s*/i, '').trim() || undefined;
 }
 
 /**
@@ -338,7 +269,7 @@ export async function parseAadhaarSecureQr(
   }
   const gender = normalizeGenderCode(genderRaw);
   if (gender) fields.gender = gender;
-  applyCareOfFields(careOf, fields);
+  const relative = applyCareOfFields(careOf, fields);
 
   const addressParts = [house, street, landmark, location, vtc, postOffice, subDistrict, district, state, pincode]
     .map(p => p.trim())
@@ -354,7 +285,7 @@ export async function parseAadhaarSecureQr(
   if (last4Match?.[1]) {
     fields.aadhaarNumber = `XXXX XXXX ${last4Match[1]}`;
   }
-  fields.nationality = 'Indian';
+  // Aadhaar is not proof of citizenship, so nationality stays blank.
 
   const summaryLines = [
     'Source: Aadhaar Secure QR (Tier 1 on-device decode)',
@@ -376,6 +307,7 @@ export async function parseAadhaarSecureQr(
       documentNumber: fields.aadhaarNumber || '',
       extractedText: summaryLines.join('\n'),
       warnings: [],
+      ...(relative ? { careOf: relative } : {}),
     },
     allowSensitiveIdRetention,
   );
@@ -414,8 +346,8 @@ export function parseAadhaarXmlQr(
     if (approxAge >= 0 && approxAge < 130) fields.age = String(approxAge);
   }
 
-  if (attrs.co) applyCareOfFields(attrs.co, fields);
-  else if (attrs.gname) fields.fatherDetails = attrs.gname;
+  const relative = attrs.co ? applyCareOfFields(attrs.co, fields) : undefined;
+  if (!attrs.co && attrs.gname) fields.fatherDetails = attrs.gname;
 
   const addrParts = [attrs.house, attrs.street, attrs.lm, attrs.loc, attrs.vtc, attrs.po, attrs.subdist, attrs.dist, attrs.state, attrs.pc]
     .map(p => (p || '').trim())
@@ -428,7 +360,6 @@ export function parseAadhaarXmlQr(
       ? attrs.uid
       : maskSensitiveIdentifier('aadhaarNumber', attrs.uid);
   }
-  fields.nationality = 'Indian';
 
   const summaryLines = [
     'Source: Aadhaar XML QR (Tier 1 on-device decode)',
@@ -451,6 +382,7 @@ export function parseAadhaarXmlQr(
       documentNumber: fields.aadhaarNumber || '',
       extractedText: summaryLines.join('\n'),
       warnings: [],
+      ...(relative ? { careOf: relative } : {}),
     },
     allowSensitiveIdRetention,
   );
@@ -586,11 +518,10 @@ export function parseStructuredQrPayload(
       else if (dl) hint = 'driving_licence';
       else if (birthPlace || str(['certificate_no'])) hint = 'birth_certificate';
 
-      const classified = classifyDocument(trimmed, hint);
       return sanitizeParsedDocument(
         {
-          documentType: classified.type,
-          documentTypeConfidence: classified.confidence,
+          documentType: hint ?? 'other',
+          documentTypeConfidence: hint ? 'high' : 'low',
           tier: 'tier1_qr',
           fields,
           suggestions: buildSuggestions(fields, 'high'),
@@ -651,138 +582,6 @@ export function parseStructuredQrPayload(
   }
 
   return null;
-}
-
-/**
- * Attempts all Tier 1 decoders (Aadhaar Secure QR, Legacy Aadhaar XML QR, Passport MRZ, JSON QR)
- * before falling back to Tier 2 OCR / free-text parsing.
- */
-export async function parseDocumentTier1First(
-  rawTextOrQr: string,
-  options?: {
-    allowSensitiveIdRetention?: boolean;
-    sourceTier?: ExtractionTier;
-  },
-): Promise<ParsedDocumentResult> {
-  const allowSensitive = Boolean(options?.allowSensitiveIdRetention);
-
-  // 1. Aadhaar Secure QR (BigInt + deflate)
-  const secureQr = await parseAadhaarSecureQr(rawTextOrQr, allowSensitive);
-  if (secureQr) return secureQr;
-
-  // 2. Legacy Aadhaar XML QR
-  const xmlQr = parseAadhaarXmlQr(rawTextOrQr, allowSensitive);
-  if (xmlQr) return xmlQr;
-
-  // 3. ICAO Passport MRZ
-  const mrz = parsePassportMrz(rawTextOrQr, allowSensitive);
-  if (mrz) return mrz;
-
-  // 4. Structured JSON QR (e-EPIC / Ration Card / Birth Certificate)
-  const jsonQr = parseStructuredQrPayload(rawTextOrQr, allowSensitive);
-  if (jsonQr) return jsonQr;
-
-  // 5. Fallback: document classifier + dedicated two-column Birth Certificate extractor + free-text extraction
-  const classified = classifyDocument(rawTextOrQr);
-  const organised = organiseRawDetails(rawTextOrQr);
-  const fields: Record<string, string> = classified.type === 'birth_certificate'
-    ? parseBirthCertificateOcr(rawTextOrQr)
-    : { ...organised.fields };
-
-  if (classified.type === 'birth_certificate') {
-    // Only fill genuinely blank fields from generic parser without letting wrong headers or issue dates overwrite DOB/address.
-    for (const [k, v] of Object.entries(organised.fields)) {
-      if (fields[k] || !v) continue;
-      if (k === 'dateOfBirth' || k === 'permanentAddress' || k === 'aadhaarNumber' || k === 'birthPlace') continue;
-      fields[k] = v;
-    }
-  }
-
-  // Extra structured document-specific field hints from OCR text (Q1–Q40 only; leave unknown fields blank)
-  if (!fields.fatherDetails) {
-    const fatherHint = rawTextOrQr.match(
-      /(?:^|\n|\b)(?:S\/O|D\/O|C\/O|Son of|Daughter of|Care of|Father(?:'s)?\s*Name|पिता\s*(?:का\s*नाम)?)\s*[:\-.]?\s*([^\n\r,;]{2,60})/i,
-    );
-    if (fatherHint?.[1]?.trim()) {
-      fields.fatherDetails = fatherHint[1].trim().replace(/[.,;]+$/, '');
-    }
-  }
-  if (!fields.spouseName) {
-    const wifeHint = rawTextOrQr.match(
-      /(?:^|\n|\b)(?:W\/O|Wife of|Husband(?:'s)?\s*Name|Spouse(?:'s)?\s*Name|पति\s*(?:का\s*नाम)?|पत्नी\s*(?:का\s*नाम)?)\s*[:\-.]?\s*([^\n\r,;]{2,60})/i,
-    );
-    if (wifeHint?.[1]?.trim()) {
-      fields.spouseName = wifeHint[1].trim().replace(/[.,;]+$/, '');
-      if (!fields.maritalStatus && /\b(?:W\/O|Wife of|पति)\b/i.test(wifeHint[0])) {
-        fields.maritalStatus = 'Currently married';
-      }
-    }
-  }
-  if (!fields.motherDetails) {
-    const motherHint = rawTextOrQr.match(
-      /(?:^|\n|\b)(?:Mother(?:'s)?\s*Name|माता\s*(?:का\s*नाम)?)\s*[:\-.]?\s*([^\n\r,;]{2,60})/i,
-    );
-    if (motherHint?.[1]?.trim()) {
-      fields.motherDetails = motherHint[1].trim().replace(/[.,;]+$/, '');
-    }
-  }
-  if (!fields.dateOfBirth && !fields.age) {
-    const yobMatch = rawTextOrQr.match(/\b(?:year\s*of\s*birth|yob|जन्म\s*वर्ष)\s*[:\-.]?\s*((?:19|20)\d{2})\b/i);
-    if (yobMatch?.[1]) {
-      const approxAge = new Date().getFullYear() - Number(yobMatch[1]);
-      if (approxAge >= 0 && approxAge < 130) fields.age = String(approxAge);
-    }
-  }
-  if (classified.type === 'aadhaar' && !fields.gender) {
-    if (/\b(?:female|महिला)\b/i.test(rawTextOrQr)) fields.gender = 'Female';
-    else if (/\b(?:male|पुरुष)\b/i.test(rawTextOrQr)) fields.gender = 'Male';
-  }
-  if (classified.type === 'voter_id' && !fields.voterIdNumber) {
-    const epicMatch = rawTextOrQr.match(/\b([A-Z]{3}\d{7})\b/);
-    if (epicMatch?.[1]) fields.voterIdNumber = epicMatch[1];
-  }
-  if (classified.type === 'driving_licence' && !fields.drivingLicence) {
-    fields.drivingLicence = 'Available';
-  }
-  if (classified.type === 'aadhaar' && !fields.aadhaarNumber) {
-    const uidMatch = rawTextOrQr.match(/\b(\d{4}[ -]?\d{4}[ -]?\d{4})\b/);
-    if (uidMatch?.[1]) fields.aadhaarNumber = uidMatch[1];
-  }
-  if (fields.dateOfBirth && !fields.age) {
-    const computed = computeAgeFromIsoDob(fields.dateOfBirth);
-    if (computed !== '') fields.age = computed;
-  }
-
-  const docNumMatch = rawTextOrQr.match(
-    /(?:document\s*(?:number|no\.?)|दस्तावेज़\s*संख्या|epic\s*(?:no\.?|number)|ration\s*card\s*(?:no\.?|number)|reg(?:istration)?\s*no\.?)\s*[:\-#]?\s*([A-Z0-9][A-Z0-9/_-]{2,})/i,
-  );
-  const birthRegNo = classified.type === 'birth_certificate'
-    ? (rawTextOrQr.match(/\b([BD]\d{12,22})\b/i)?.[1] || '')
-    : '';
-  const docNumber =
-    birthRegNo
-    || docNumMatch?.[1]?.trim()
-    || fields.aadhaarNumber
-    || fields.voterIdNumber
-    || fields.passportNumber
-    || '';
-
-  return sanitizeParsedDocument(
-    {
-      documentType: classified.type,
-      documentTypeConfidence: classified.confidence,
-      tier: options?.sourceTier ?? 'manual',
-      fields,
-      suggestions: buildSuggestions(fields, options?.sourceTier === 'tier2_ocr' ? 'medium' : 'medium'),
-      documentNumber: docNumber,
-      extractedText: rawTextOrQr,
-      warnings:
-        options?.sourceTier === 'tier2_ocr'
-          ? ['On-device OCR can misread handwriting or low-contrast photos. Compare every field against the original document.']
-          : [],
-    },
-    allowSensitive,
-  );
 }
 
 /**
@@ -852,270 +651,8 @@ export function sanitizeParsedDocument(
 }
 
 /**
- * Safely merges decoded QR / 1D / 2D barcode values into a parsed document result.
- * Never leaks unmasked Aadhaar/PAN/Voter/bank identifiers unless retention is authorized.
- */
-export function mergeBarcodesIntoParsedResult(
-  parsed: ParsedDocumentResult,
-  codes: DetectedCode[],
-  allowSensitiveIdRetention = false,
-): ParsedDocumentResult {
-  if (!codes || codes.length === 0) return parsed;
-  const uniqueCodes: DetectedCode[] = [];
-  const seen = new Set<string>();
-  for (const code of codes) {
-    const raw = (code.rawValue || '').trim();
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    uniqueCodes.push({ format: code.format || 'barcode', rawValue: raw });
-  }
-  if (uniqueCodes.length === 0) return parsed;
-
-  const nextFields: Record<string, string> = { ...parsed.fields };
-  let nextDocNumber = parsed.documentNumber || '';
-  const extraLines: string[] = [];
-
-  for (const code of uniqueCodes) {
-    const raw = code.rawValue.trim();
-    const isLongStructured = raw.length > 64 || raw.startsWith('<') || raw.startsWith('{');
-    if (!nextFields.aadhaarNumber && /^\d{4}[ -]?\d{4}[ -]?\d{4}$/.test(raw)) {
-      nextFields.aadhaarNumber = allowSensitiveIdRetention ? raw : maskSensitiveIdentifier('aadhaarNumber', raw);
-    } else if (!nextFields.voterIdNumber && /^[A-Z]{3}\d{7}$/i.test(raw)) {
-      nextFields.voterIdNumber = allowSensitiveIdRetention ? raw.toUpperCase() : maskSensitiveIdentifier('voterIdNumber', raw);
-    }
-    if (!nextDocNumber && !isLongStructured) {
-      nextDocNumber = raw;
-    }
-    if (!isLongStructured && parsed.tier !== 'tier1_qr') {
-      const displayVal = allowSensitiveIdRetention
-        ? raw
-        : /^\d{4}[ -]?\d{4}[ -]?\d{4}$/.test(raw)
-          ? maskSensitiveIdentifier('aadhaarNumber', raw)
-          : /^[A-Z]{3}\d{7}$/i.test(raw)
-            ? maskSensitiveIdentifier('voterIdNumber', raw)
-            : redactRawOcrText(raw);
-      extraLines.push(`Barcode (${code.format}): ${displayVal}`);
-    }
-  }
-
-  return sanitizeParsedDocument(
-    {
-      ...parsed,
-      fields: nextFields,
-      suggestions: buildSuggestions(nextFields, parsed.tier === 'tier1_qr' || parsed.tier === 'tier1_structured' ? 'high' : 'medium'),
-      documentNumber: nextDocNumber,
-      extractedText: extraLines.length > 0
-        ? [parsed.extractedText, ...extraLines].filter(Boolean).join('\n')
-        : parsed.extractedText,
-      detectedCodes: [...(parsed.detectedCodes || []), ...uniqueCodes],
-    },
-    allowSensitiveIdRetention,
-  );
-}
-
-/**
- * Merges multiple scanned document results for the same household member.
- * Tier 1 QR/structured fields take precedence over Tier 2 OCR fields so machine-readable data
- * is never overwritten by noisier OCR output.
- */
-export function mergeParsedDocuments(
-  items: ParsedDocumentResult[],
-  allowSensitiveIdRetention = false,
-): {
-  fields: Record<string, string>;
-  suggestions: DetailSuggestion[];
-  documentNumber: string;
-  extractedText: string;
-} {
-  const tierPriority: Record<ExtractionTier, number> = {
-    tier1_qr: 4,
-    tier1_structured: 3,
-    manual: 2,
-    tier2_ocr: 1,
-  };
-  const sorted = [...items].sort((a, b) => tierPriority[b.tier] - tierPriority[a.tier]);
-  const fields: Record<string, string> = {};
-  const suggestionsMap = new Map<string, DetailSuggestion>();
-
-  for (const item of sorted) {
-    const safe = sanitizeParsedDocument(item, allowSensitiveIdRetention);
-    for (const [key, val] of Object.entries(safe.fields)) {
-      if (val && !fields[key]) {
-        fields[key] = val;
-      }
-    }
-    for (const s of safe.suggestions) {
-      if (s.value && !suggestionsMap.has(s.key)) {
-        suggestionsMap.set(s.key, s);
-      }
-    }
-  }
-
-  const documentNumber = sorted.find(i => i.documentNumber)?.documentNumber || '';
-  const extractedText = sorted
-    .map((i, idx) => `--- Document ${idx + 1}: ${DOCUMENT_TYPE_LABELS[i.documentType]} (${i.tier}) ---\n${i.extractedText}`)
-    .join('\n\n');
-
-  return {
-    fields,
-    suggestions: Array.from(suggestionsMap.values()),
-    documentNumber: allowSensitiveIdRetention ? documentNumber : redactRawOcrText(documentNumber),
-    extractedText: allowSensitiveIdRetention ? extractedText : redactRawOcrText(extractedText),
-  };
-}
-
-const NATIVE_CODE_FORMATS = [
-  'qr_code',
-  'pdf417',
-  'aztec',
-  'data_matrix',
-  'code_128',
-  'code_39',
-  'code_93',
-  'ean_13',
-  'ean_8',
-  'upc_a',
-  'upc_e',
-  'itf',
-  'codabar',
-];
-
-type NativeDetectorCtor = new (opts?: { formats?: string[] }) => {
-  detect: (source: ImageBitmap | HTMLCanvasElement | HTMLImageElement | Blob) => Promise<Array<{ format?: string; rawValue?: string }>>;
-};
-
-let zxingReaderPromise: Promise<{
-  decodeCanvas: (canvas: HTMLCanvasElement) => DetectedCode[];
-}> | null = null;
-
-function getZxingDecoder() {
-  if (!zxingReaderPromise) {
-    zxingReaderPromise = import('@zxing/library').then(zxing => {
-      const formatNames: Record<number, string> = {
-        [zxing.BarcodeFormat.QR_CODE]: 'qr_code',
-        [zxing.BarcodeFormat.MICRO_QR_CODE]: 'micro_qr_code',
-        [zxing.BarcodeFormat.PDF_417]: 'pdf417',
-        [zxing.BarcodeFormat.DATA_MATRIX]: 'data_matrix',
-        [zxing.BarcodeFormat.AZTEC]: 'aztec',
-        [zxing.BarcodeFormat.CODE_128]: 'code_128',
-        [zxing.BarcodeFormat.CODE_39]: 'code_39',
-        [zxing.BarcodeFormat.CODE_93]: 'code_93',
-        [zxing.BarcodeFormat.EAN_13]: 'ean_13',
-        [zxing.BarcodeFormat.EAN_8]: 'ean_8',
-        [zxing.BarcodeFormat.UPC_A]: 'upc_a',
-        [zxing.BarcodeFormat.UPC_E]: 'upc_e',
-        [zxing.BarcodeFormat.ITF]: 'itf',
-        [zxing.BarcodeFormat.CODABAR]: 'codabar',
-      };
-      const hints = new Map<number, unknown>();
-      hints.set(zxing.DecodeHintType.TRY_HARDER, true);
-      hints.set(zxing.DecodeHintType.POSSIBLE_FORMATS, [
-        zxing.BarcodeFormat.QR_CODE,
-        zxing.BarcodeFormat.MICRO_QR_CODE,
-        zxing.BarcodeFormat.PDF_417,
-        zxing.BarcodeFormat.DATA_MATRIX,
-        zxing.BarcodeFormat.AZTEC,
-        zxing.BarcodeFormat.CODE_128,
-        zxing.BarcodeFormat.CODE_39,
-        zxing.BarcodeFormat.CODE_93,
-        zxing.BarcodeFormat.EAN_13,
-        zxing.BarcodeFormat.EAN_8,
-        zxing.BarcodeFormat.UPC_A,
-        zxing.BarcodeFormat.UPC_E,
-        zxing.BarcodeFormat.ITF,
-        zxing.BarcodeFormat.CODABAR,
-      ]);
-
-      const reader = new zxing.MultiFormatReader();
-      reader.setHints(hints);
-
-      const decodeCanvas = (canvas: HTMLCanvasElement): DetectedCode[] => {
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx || canvas.width === 0 || canvas.height === 0) return [];
-        const { width, height } = canvas;
-        const rgba = ctx.getImageData(0, 0, width, height).data;
-        const luminances = new Uint8ClampedArray(width * height);
-        for (let i = 0, p = 0; p < luminances.length; i += 4, p += 1) {
-          luminances[p] = (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
-        }
-        const source = new zxing.RGBLuminanceSource(luminances, width, height);
-        const attempts = [
-          () => new zxing.BinaryBitmap(new zxing.HybridBinarizer(source)),
-          () => new zxing.BinaryBitmap(new zxing.GlobalHistogramBinarizer(source)),
-        ];
-        if (width * height <= 1280 * 1280) {
-          attempts.push(() => new zxing.BinaryBitmap(new zxing.HybridBinarizer(source.invert())));
-        }
-        for (const makeBitmap of attempts) {
-          try {
-            const res = reader.decodeWithState(makeBitmap());
-            const text = res?.getText?.()?.trim();
-            if (text) {
-              const fmt = res.getBarcodeFormat();
-              return [{ format: formatNames[fmt] || 'barcode', rawValue: text }];
-            }
-          } catch {
-            // Not found in this binarizer pass — try next fast pass.
-          } finally {
-            reader.reset();
-          }
-        }
-        return [];
-      };
-
-      return { decodeCanvas };
-    }).catch(() => ({ decodeCanvas: () => [] }));
-  }
-  return zxingReaderPromise;
-}
-
-/**
- * Detects QR codes AND 1D/2D barcodes from an already-decoded HTMLCanvasElement.
- * Uses hardware-accelerated native BarcodeDetector first when available, then falls
- * back to pure-JS `@zxing/library` so Firefox, Safari/iOS, and desktop Chrome all work.
- */
-export async function detectCodesFromCanvas(canvas: HTMLCanvasElement): Promise<DetectedCode[]> {
-  const results: DetectedCode[] = [];
-  const seen = new Set<string>();
-  const push = (format: string, rawValue: string) => {
-    const val = rawValue.trim();
-    if (!val || seen.has(val)) return;
-    seen.add(val);
-    results.push({ format: format || 'barcode', rawValue: val });
-  };
-
-  const DetectorCtor = (globalThis as unknown as { BarcodeDetector?: NativeDetectorCtor }).BarcodeDetector;
-  if (DetectorCtor) {
-    try {
-      let detector: InstanceType<NativeDetectorCtor>;
-      try {
-        detector = new DetectorCtor({ formats: NATIVE_CODE_FORMATS });
-      } catch {
-        detector = new DetectorCtor();
-      }
-      const detected = await detector.detect(canvas);
-      for (const item of detected) {
-        if (typeof item.rawValue === 'string' && item.rawValue.trim()) {
-          push(item.format || 'qr_code', item.rawValue);
-        }
-      }
-      if (results.length > 0) return results;
-    } catch {
-      // Fall through cleanly to @zxing/library.
-    }
-  }
-
-  // Universal pure-JS fallback (works 100% offline in every browser / WebView).
-  const decoder = await getZxingDecoder();
-  for (const item of decoder.decodeCanvas(canvas)) {
-    push(item.format, item.rawValue);
-  }
-  return results;
-}
-
-/**
  * Parses spelled-out English birth dates found on Indian CRS Birth Certificates
- * (e.g. "TENTH JUNE TWO THOUSAND TWENTY SIX" -> "2026-06-10"), which stays accurate
+ * (e.g. "FOURTEENTH MARCH TWO THOUSAND TWENTY ONE" -> "2021-03-14"), which stays accurate
  * even when OCR misreads "10" as "16" on the numeric line.
  */
 function parseSpelledOutDate(raw: string): string {
@@ -1183,7 +720,7 @@ function splitRowColumns(line: string): string[] {
  * never confuses father/mother Aadhaar fields with the child's ID, and prefers the
  * spelled-out birth date line when OCR garbles a digit.
  */
-function parseBirthCertificateOcr(rawText: string): Record<string, string> {
+export function parseBirthCertificateOcr(rawText: string): Record<string, string> {
   const fields: Record<string, string> = {};
   const lines = rawText.split(/\r?\n/).map(l => l.replace(/\s+$/g, ''));
 
@@ -1316,117 +853,6 @@ function parseBirthCertificateOcr(rawText: string): Record<string, string> {
   }
 
   return fields;
-}
-
-/**
- * High-resolution corner crop scan for small QR codes on full-page A4 documents
- * (e.g. bottom-left authenticity QR on CRS Birth Certificates). Runs ONLY when the
- * full-page scan returned 0 codes.
- */
-export async function detectCornerCodesFromBitmap(bitmap: ImageBitmap): Promise<DetectedCode[]> {
-  if (typeof document === 'undefined' || !bitmap.width || !bitmap.height) return [];
-  const cropW = Math.round(bitmap.width * 0.42);
-  const cropH = Math.round(bitmap.height * 0.34);
-  if (cropW < 120 || cropH < 120) return [];
-
-  // Bottom-left first (CRS Birth Certificates), then bottom-right, top-right, top-left.
-  const corners = [
-    { sx: 0, sy: bitmap.height - cropH },
-    { sx: bitmap.width - cropW, sy: bitmap.height - cropH },
-    { sx: bitmap.width - cropW, sy: 0 },
-    { sx: 0, sy: 0 },
-  ];
-
-  const tile = document.createElement('canvas');
-  const tileSize = Math.min(800, Math.max(cropW, cropH));
-  const scale = Math.min(1, tileSize / Math.max(cropW, cropH));
-  tile.width = Math.max(1, Math.round(cropW * scale));
-  tile.height = Math.max(1, Math.round(cropH * scale));
-  const ctx = tile.getContext('2d', { willReadFrequently: true });
-  if (!ctx) {
-    tile.width = 0;
-    tile.height = 0;
-    return [];
-  }
-
-  try {
-    for (const c of corners) {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, tile.width, tile.height);
-      ctx.drawImage(bitmap, c.sx, c.sy, cropW, cropH, 0, 0, tile.width, tile.height);
-      const found = await detectCodesFromCanvas(tile);
-      if (found.length > 0) return found;
-    }
-    return [];
-  } finally {
-    tile.width = 0;
-    tile.height = 0;
-  }
-}
-
-/**
- * Detects all QR codes and 1D/2D barcodes in an image file, 100% on-device.
- */
-export async function detectCodesFromImageFile(file: Blob): Promise<DetectedCode[]> {
-  if (typeof document === 'undefined' || typeof createImageBitmap !== 'function') {
-    const DetectorCtor = (globalThis as unknown as { BarcodeDetector?: NativeDetectorCtor }).BarcodeDetector;
-    if (!DetectorCtor) return [];
-    try {
-      const detector = new DetectorCtor({ formats: ['qr_code', 'pdf417', 'code_128', 'code_39', 'ean_13'] });
-      const codes = await detector.detect(file);
-      return codes
-        .filter(c => typeof c.rawValue === 'string' && c.rawValue.trim())
-        .map(c => ({ format: c.format || 'qr_code', rawValue: c.rawValue!.trim() }));
-    } catch {
-      return [];
-    }
-  }
-
-  let bitmap: ImageBitmap | null = null;
-  let canvas: HTMLCanvasElement | null = null;
-  try {
-    try {
-      bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-    } catch {
-      bitmap = await createImageBitmap(file);
-    }
-    const maxDim = 1280;
-    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height, 1));
-    const width = Math.max(1, Math.round(bitmap.width * scale));
-    const height = Math.max(1, Math.round(bitmap.height * scale));
-    canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return [];
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, width, height);
-    ctx.drawImage(bitmap, 0, 0, width, height);
-    const full = await detectCodesFromCanvas(canvas);
-    if (full.length > 0) return full;
-    return await detectCornerCodesFromBitmap(bitmap);
-  } catch {
-    return [];
-  } finally {
-    if (bitmap && typeof bitmap.close === 'function') bitmap.close();
-    if (canvas) {
-      canvas.width = 0;
-      canvas.height = 0;
-    }
-  }
-}
-
-/**
- * Attempts universal on-device QR / barcode decoding before falling back to OCR.
- * Prefers QR / PDF417 / 2D codes when multiple symbols appear on one card.
- */
-export async function detectQrFromImageFile(file: Blob): Promise<string | null> {
-  const codes = await detectCodesFromImageFile(file);
-  if (codes.length === 0) return null;
-  const preferred = codes.find(c =>
-    c.format === 'qr_code' || c.format === 'micro_qr_code' || c.format === 'pdf417' || c.format === 'aztec' || c.format === 'data_matrix',
-  );
-  return (preferred || codes[0]).rawValue;
 }
 
 /**

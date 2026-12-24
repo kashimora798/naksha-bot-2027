@@ -3,11 +3,14 @@ import { Button, Sheet } from '../ui';
 import { Icon, type IconName } from './Icons';
 import DocumentScanner from './DocumentScanner';
 import { DOCUMENT_TYPE_LABELS, type DocumentType } from '../../lib/phase-two-doc-parser';
-import type { HouseholdSortResult } from '../../lib/phase-two-household-sorter';
+import type { LinkResult } from '../../lib/scan/link';
+import type { PageKey } from '../../lib/scan/page-store';
+import { shortName } from '../../lib/scan/names';
 import { translateMemberFields, TRANSLATION_LANGUAGES } from '../../lib/phase-two-translate';
 import MemberEditor from './MemberEditor';
 import MemberFlashcard from './MemberFlashcard';
 import FieldQuickEdit from './FieldQuickEdit';
+import FamilyTreePanel from './FamilyTreePanel';
 import QuickAddPerson from './QuickAddPerson';
 import WorkDictation from './WorkDictation';
 import { parseKinshipRole, KINSHIP_LABELS, swapHouseholdHead } from '../../lib/family-tree';
@@ -55,6 +58,8 @@ interface FamilyWorkspaceProps {
   maxMembersPerHousehold?: number;
   realScansEnabled?: boolean;
   sensitiveIdRetentionAuthorized?: boolean;
+  /** Key of the unlocked vault, used to seal scanned photos. */
+  vaultKey?: PageKey | null;
   onBack: () => void;
   onSaveFamily: (family: FamilyRecord, isNew: boolean) => SaveResult;
   onDeleteFamily?: (familyId: string) => void;
@@ -79,6 +84,7 @@ export default function FamilyWorkspace({
   maxMembersPerHousehold = PHASE_TWO_PLAN.membersPerHousehold,
   realScansEnabled = false,
   sensitiveIdRetentionAuthorized = false,
+  vaultKey = null,
   onBack,
   onSaveFamily,
   onDeleteFamily,
@@ -109,6 +115,7 @@ export default function FamilyWorkspace({
   const [workOpen, setWorkOpen] = useState(false);
   const [personMenuOpen, setPersonMenuOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [treeOpen, setTreeOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingMember, setEditingMember] = useState<FamilyMember | null>(null);
   const [pendingDeleteSummary, setPendingDeleteSummary] = useState<PiiFreeDeleteSummary | null>(null);
@@ -295,11 +302,12 @@ export default function FamilyWorkspace({
     goToMember(saved, member.id);
   };
 
-  const makeHead = () => {
+  const makeHead = (memberId = currentMember?.id) => {
     setPersonMenuOpen(false);
-    if (!activeFamily || !currentMember || currentMember.isHead) return;
-    const saved = saveFamily(swapHouseholdHead(activeFamily, currentMember.id), false, `${memberName(currentMember)} is now head · relations updated`);
-    if (saved) goToMember(saved, currentMember.id);
+    const next = activeFamily?.members.find(member => member.id === memberId);
+    if (!activeFamily || !next || next.isHead) return;
+    const saved = saveFamily(swapHouseholdHead(activeFamily, next.id), false, `${memberName(next)} is now head · relations updated`);
+    if (saved) goToMember(saved, next.id);
   };
 
   const requestDeleteMember = (member: FamilyMember) => {
@@ -375,10 +383,7 @@ export default function FamilyWorkspace({
       onRequestPayment();
       return;
     }
-    if (activeFamily && !canAddMember(activeFamily, maxMembersPerHousehold)) {
-      setError(limitMessage);
-      return;
-    }
+    // A full family can still scan: more papers of the same people add their missing details.
     setScannerOpen(true);
   };
 
@@ -387,17 +392,16 @@ export default function FamilyWorkspace({
    * family tree inferred) as ONE household record consuming at most ONE household credit,
    * then opens the clean card-by-card review flow.
    */
-  const useSortedHousehold = (result: HouseholdSortResult) => {
-    setScannerOpen(false);
+  const useSortedHousehold = (result: LinkResult): FamilyRecord | null => {
     if (!activeFamily && !canStartNewHousehold) {
       onRequestPayment();
-      return;
+      return null;
     }
     const base = activeFamily || createFamily(hlb);
     const isCreating = !activeFamily || isNewFamily;
     if (result.members.length > maxMembersPerHousehold) {
       setError(limitMessage);
-      return;
+      return null;
     }
     const timestamp = nowIso();
     const attachedDocs = result.documents.map(doc => ({ ...doc, familyId: base.id }));
@@ -425,7 +429,7 @@ export default function FamilyWorkspace({
           id: makeId('audit'),
           action: 'scanned',
           at: timestamp,
-          note: `Sorted ${attachedDocs.length} doc${attachedDocs.length === 1 ? '' : 's'} into ${result.members.length} person card${result.members.length === 1 ? '' : 's'}${result.limitReached ? ' (auto-stopped at limit)' : ''}`,
+          note: `Sorted ${attachedDocs.length} doc${attachedDocs.length === 1 ? '' : 's'} into ${result.members.length} person card${result.members.length === 1 ? '' : 's'}`,
         },
       ],
     };
@@ -435,16 +439,21 @@ export default function FamilyWorkspace({
       isCreating,
       `${result.members.length} ${result.members.length === 1 ? 'person' : 'people'} ready to check`,
     );
-    if (!saved) return;
+    if (!saved) {
+      setScannerOpen(false);
+      return null;
+    }
     const ordered = sortMembers(saved.members);
     const firstUnchecked = ordered.findIndex(member => !isChecked(member));
     setCardIndex(firstUnchecked >= 0 ? firstUnchecked : 0);
+    return saved;
   };
 
   // ---------- Render ----------
 
   const menuItems: { icon: IconName; label: string; hint?: string; onClick: () => void; danger?: boolean }[] = activeFamily
     ? [
+        { icon: 'camera' as const, label: 'Scan papers', hint: 'Add papers or finish pages left open', onClick: openScanner },
         { icon: 'sparkles' as const, label: 'Translate card', hint: 'Convert details to any language', onClick: () => setTranslateOpen(true) },
         ...(onExportFamilyPdf && !isNewFamily ? [
           { icon: 'file' as const, label: 'Family PDF · words', hint: 'Son, Male, Hindu…', onClick: () => onExportFamilyPdf(activeFamily, 'words') },
@@ -464,12 +473,12 @@ export default function FamilyWorkspace({
         ] : []),
         { icon: 'download' as const, label: 'Backup file (.zip)', onClick: onExport },
         ...(onOpenVault ? [{ icon: 'lock' as const, label: 'Backup & privacy', onClick: onOpenVault }] : []),
-        ...(onOpenHlbWipe ? [{ icon: 'trash' as const, label: `Delete all data of HLB ${hlb}`, onClick: onOpenHlbWipe, danger: true }] : []),
+        ...(onOpenHlbWipe ? [{ icon: 'trash' as const, label: `Delete family records in folder ${hlb}`, onClick: onOpenHlbWipe, danger: true }] : []),
       ];
 
   const freeLabel = entitlement.paidCredits > 0
     ? `${entitlement.paidCredits} paid households left`
-    : `${effectiveFreeLeft} free households left (all HLBs)`;
+    : `${effectiveFreeLeft} free households left (all folders)`;
 
   return (
     <div className="phase2-workspace min-h-screen bg-[var(--color-canvas)]">
@@ -485,7 +494,7 @@ export default function FamilyWorkspace({
           </button>
           <div className="min-w-0 flex-1">
             <h1 className="truncate text-lg font-black tracking-tight text-[var(--color-ink)]">
-              {activeFamily ? (activeFamily.members.length ? activeFamily.name : 'New family') : `HLB ${hlb}`}
+              {activeFamily ? (activeFamily.members.length ? activeFamily.name : 'New family') : `Folder ${hlb}`}
             </h1>
             <p className="truncate text-xs font-semibold text-[var(--color-ink-secondary)]">
               {activeFamily
@@ -493,6 +502,16 @@ export default function FamilyWorkspace({
                 : `${householdFamilies.length} ${householdFamilies.length === 1 ? 'family' : 'families'} · परिवार`}
             </p>
           </div>
+          {activeFamily && activeFamily.members.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setTreeOpen(true)}
+              className="flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-[var(--color-accent-tint)] px-3.5 text-sm font-bold text-[var(--color-accent)]"
+              aria-label="Family tree"
+            >
+              <Icon name="tree" size={18} /> Tree
+            </button>
+          )}
           {menuItems.length > 0 && (
             <button type="button" onClick={() => setMenuOpen(true)} className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[var(--color-ink-secondary)] hover:bg-[var(--color-surface-2)]" aria-label="More options">
               <Icon name="more" size={22} />
@@ -620,13 +639,13 @@ export default function FamilyWorkspace({
           <div className="space-y-2">
             <p className="text-sm text-[var(--color-ink-secondary)]">{memberSubtitle(currentMember)}</p>
             <MenuButton icon="edit" label="Edit all questions" onClick={() => { setPersonMenuOpen(false); openFullEditor(currentMember); }} />
-            {!currentMember.isHead && <MenuButton icon="users" label="Make head of family" hint="Relations are changed automatically" onClick={makeHead} />}
+            {!currentMember.isHead && <MenuButton icon="users" label="Make head of family" hint="Relations are changed automatically" onClick={() => makeHead()} />}
             <MenuButton icon="trash" label="Remove this person" danger onClick={() => requestDeleteMember(currentMember)} />
           </div>
         )}
       </Sheet>
 
-      <Sheet open={menuOpen} onClose={() => setMenuOpen(false)} title={activeFamily ? 'Family options' : `HLB ${hlb}`} maxWidth="sm" className="phase2-sheet" panelClassName="phase2-sheet-panel" closeIcon={<Icon name="close" size={18} />}>
+      <Sheet open={menuOpen} onClose={() => setMenuOpen(false)} title={activeFamily ? 'Family options' : `Folder ${hlb}`} maxWidth="sm" className="phase2-sheet" panelClassName="phase2-sheet-panel" closeIcon={<Icon name="close" size={18} />}>
         <div className="space-y-2">
           {menuItems.map(item => (
             <MenuButton key={item.label} icon={item.icon} label={item.label} hint={item.hint} danger={item.danger} onClick={() => { setMenuOpen(false); item.onClick(); }} />
@@ -634,9 +653,22 @@ export default function FamilyWorkspace({
         </div>
       </Sheet>
 
+      <Sheet open={treeOpen && Boolean(activeFamily)} onClose={() => setTreeOpen(false)} title="Family tree · परिवार वृक्ष" maxWidth="3xl" className="phase2-sheet" panelClassName="phase2-sheet-panel" closeIcon={<Icon name="close" size={18} />}>
+        {activeFamily && (
+          <FamilyTreePanel
+            family={activeFamily}
+            onEditMember={member => { setTreeOpen(false); openFullEditor(member); }}
+            onSwapHead={makeHead}
+          />
+        )}
+      </Sheet>
+
       <DocumentScanner
         open={scannerOpen}
         hlb={hlb}
+        vaultKey={vaultKey}
+        familyId={activeFamily && !isNewFamily ? activeFamily.id : ''}
+        savedFamilyIds={families.map(f => f.id)}
         existingMembers={activeFamily?.members || []}
         existingHeadId={activeFamily?.headMemberId}
         maxMembers={maxMembersPerHousehold}
@@ -832,7 +864,7 @@ function PeopleStrip({ members, activeIndex, onSelect, onAdd, canAdd }: {
     <div className="-mx-3 mb-3 flex gap-2 overflow-x-auto px-3 pb-1 sm:mx-0 sm:px-0" role="tablist" aria-label="People in this family">
       {members.map((member, index) => {
         const active = index === activeIndex;
-        const firstName = memberName(member).split(/\s+/)[0] || 'Person';
+        const firstName = shortName(memberName(member), members.map(memberName)) || 'Person';
         return (
           <button
             key={member.id}

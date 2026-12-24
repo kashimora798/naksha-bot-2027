@@ -60,7 +60,7 @@ export default function HlbWipeSheet({
     <Sheet
       open={open}
       onClose={busy ? () => {} : onClose}
-      title={`Wipe all data for HLB ${expectedCode}`}
+      title={`Delete family records in folder ${expectedCode}`}
       maxWidth="md"
       className="phase2-sheet"
       panelClassName="phase2-sheet-panel"
@@ -68,12 +68,12 @@ export default function HlbWipeSheet({
     >
       <div className="space-y-4">
         <p className="text-xs text-[var(--color-ink-secondary)]">
-          Double-confirmed permanent deletion of local and synced Phase 2 records for this HLB.
+          This deletes the records in this folder from this device and from cloud sync. You confirm twice.
         </p>
         <div className="rounded-[var(--radius-md)] border border-rose-200 bg-rose-50 p-3.5 text-xs leading-relaxed text-rose-900">
-          <p className="font-bold">Permanent HLB wipe — cannot be undone</p>
+          <p className="font-bold">This cannot be undone</p>
           <p className="mt-1">
-            This will permanently erase all Phase 2 records stored under <strong>HLB {expectedCode}</strong>:
+            This will permanently erase all family records in <strong>folder {expectedCode}</strong>:
           </p>
           <ul className="mt-2 list-disc space-y-1 pl-4 text-[11px]">
             <li>
@@ -81,13 +81,13 @@ export default function HlbWipeSheet({
               <strong>{memberCount}</strong> member card{memberCount === 1 ? '' : 's'}, and{' '}
               <strong>{documentCount}</strong> attached document{documentCount === 1 ? '' : 's'} from this device&apos;s encrypted IndexedDB vault.
             </li>
-            <li>Local per-HLB consent record for HLB {expectedCode}.</li>
+            <li>Consent record on this device for folder {expectedCode}.</li>
             {isSignedIn && (
-              <li>Remote encrypted ciphertext rows for HLB {expectedCode} in cloud sync storage.</li>
+              <li>Encrypted cloud copies of folder {expectedCode}.</li>
             )}
           </ul>
           <p className="mt-2 text-[11px] font-semibold text-rose-800">
-            Other HLBs and your account&apos;s paid household scan credits are NOT affected.
+            Other folders, your maps and your account&apos;s paid household scan credits are NOT affected.
           </p>
         </div>
 
@@ -95,7 +95,7 @@ export default function HlbWipeSheet({
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] border border-[var(--color-hairline)] bg-[var(--color-surface-2)] p-3">
             <div className="text-[11px] text-[var(--color-ink-secondary)]">
               <p className="font-bold text-[var(--color-ink)]">Recommended before wiping</p>
-              <p className="mt-0.5">Save an AES-256-GCM encrypted HLB backup (.zip) to restore later if needed.</p>
+              <p className="mt-0.5">Save an encrypted backup of this folder (.zip) to restore later if needed.</p>
             </div>
             <Button
               size="sm"
@@ -112,7 +112,7 @@ export default function HlbWipeSheet({
         <div className="space-y-3">
           <div>
             <label htmlFor="hlb-wipe-code-input" className="block text-xs font-bold text-[var(--color-ink)]">
-              1. Type <span className="rounded bg-[var(--color-surface-2)] px-1.5 py-0.5 font-mono text-[var(--color-danger)]">{expectedCode}</span> to confirm the HLB code
+              1. Type <span className="rounded bg-[var(--color-surface-2)] px-1.5 py-0.5 font-mono text-[var(--color-danger)]">{expectedCode}</span> to confirm the folder number
             </label>
             <input
               id="hlb-wipe-code-input"
@@ -133,8 +133,8 @@ export default function HlbWipeSheet({
               className="mt-0.5 h-4 w-4 accent-rose-600"
             />
             <span>
-              2. I confirm that I want to permanently wipe all Phase 2 households, documents, and consent for{' '}
-              <strong>HLB {expectedCode}</strong>{isSignedIn ? ' from this device and encrypted cloud storage' : ' from this device'}.
+              2. I confirm that I want to permanently delete all families, documents, and consent for{' '}
+              <strong>folder {expectedCode}</strong>{isSignedIn ? ' from this device and encrypted cloud storage' : ' from this device'}.
             </span>
           </label>
         </div>
@@ -155,7 +155,7 @@ export default function HlbWipeSheet({
             className="!bg-rose-600 hover:!bg-rose-700 disabled:!opacity-50"
             icon={<Icon name="trash" size={16} />}
           >
-            {busy ? 'Wiping HLB data…' : `Permanently wipe HLB ${expectedCode}`}
+            {busy ? 'Deleting…' : `Delete records in folder ${expectedCode}`}
           </Button>
         </div>
       </div>

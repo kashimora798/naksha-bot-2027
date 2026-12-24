@@ -3,7 +3,7 @@ interface PhaseToggleProps {
   onSwitch: (phase: 'phase1' | 'phase2') => void;
 }
 
-/** Simple one-tap toggle between Phase 1 (Maps) and Phase 2 (Families). */
+/** One-tap toggle between the map maker (phase1) and family data (phase2). */
 export default function PhaseToggle({ active, onSwitch }: PhaseToggleProps) {
   const pill = (isActive: boolean) =>
     `min-h-8 rounded-full px-3 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
@@ -15,7 +15,7 @@ export default function PhaseToggle({ active, onSwitch }: PhaseToggleProps) {
   return (
     <div
       role="tablist"
-      aria-label="Dashboard phase"
+      aria-label="Choose maps or family data"
       className="inline-flex shrink-0 items-center rounded-full border border-[var(--color-hairline)] bg-[var(--color-surface)] p-0.5 shadow-xs"
     >
       <button
@@ -25,7 +25,7 @@ export default function PhaseToggle({ active, onSwitch }: PhaseToggleProps) {
         onClick={() => onSwitch('phase1')}
         className={pill(active === 'phase1')}
       >
-        Phase 1
+        Maps
       </button>
       <button
         type="button"
@@ -34,7 +34,7 @@ export default function PhaseToggle({ active, onSwitch }: PhaseToggleProps) {
         onClick={() => onSwitch('phase2')}
         className={pill(active === 'phase2')}
       >
-        Phase 2
+        Family
       </button>
     </div>
   );

@@ -422,7 +422,7 @@ export default function VaultSheet({
                       )}
                       {consentActive && onRevokeConsent && (
                         <Button fullWidth variant="plain" onClick={() => void onRevokeConsent()} disabled={busy}>
-                          Withdraw consent for HLB {hlb}
+                          Withdraw consent for folder {hlb}
                         </Button>
                       )}
                       {onOpenHlbWipe && (
@@ -434,7 +434,7 @@ export default function VaultSheet({
                           className="text-[var(--color-danger)]"
                           icon={<Icon name="trash" size={16} />}
                         >
-                          Delete all data of HLB {hlb}
+                          Delete family records in folder {hlb}
                         </Button>
                       )}
                     </div>

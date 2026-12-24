@@ -24,6 +24,14 @@ const routeSeo = [
     keywords: 'HLO map maker, HLB map maker, nazari naksha, census 2027 map maker, free nazari naksha maker, नजरी नक्शा',
   },
   {
+    route: '/phase-two',
+    lang: 'en',
+    title: 'Family Details and Family Tree in One Place — NakshaBot',
+    desc: 'Keep your family’s details in one place. Sort people by relation and age, see your family tree, and save it as a PDF.',
+    canonical: `${BASE}/phase-two`,
+    keywords: 'family tree maker, family details organiser, family data in one place, परिवार वृक्ष, वंश वृक्ष',
+  },
+  {
     route: '/how-it-works',
     lang: 'en',
     title: 'How NakshaBot Works — HLB Map Maker for Census 2027',

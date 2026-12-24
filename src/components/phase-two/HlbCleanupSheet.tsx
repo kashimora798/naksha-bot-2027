@@ -58,7 +58,7 @@ export default function HlbCleanupSheet({
     <Sheet open={open} onClose={onClose} title="Review & Clean Up HLBs" maxWidth="lg">
       <div className="space-y-4">
         <p className="text-xs leading-relaxed text-[var(--color-ink-secondary)]">
-          Keep only clean, verified HLB maps on your Main Dashboard and Phase 2 selector. Pick one canonical copy for duplicate HLBs, or hide incomplete and failed drafts anytime (you can restore them here later).
+          Keep only clean, verified HLB maps on your dashboard and in your family folders. Pick one canonical copy for duplicate HLBs, or hide incomplete and failed drafts anytime (you can restore them here later).
         </p>
 
         {/* Filter Tabs */}
@@ -110,9 +110,9 @@ export default function HlbCleanupSheet({
             </p>
             <p className="mt-1 text-xs text-[var(--color-ink-secondary)]">
               {tab === 'review'
-                ? 'Every active HLB is deduplicated and ready for your dashboard and Phase 2 workspace.'
+                ? 'Every active HLB is deduplicated and ready for your dashboard and family folders.'
                 : tab === 'ready'
-                  ? 'Review incomplete items or complete a Phase 1 map to add an HLB here.'
+                  ? 'Review incomplete items or complete a map to add an HLB here.'
                   : 'Any incomplete, failed, or duplicate HLB you reject will appear here so you can restore it anytime.'}
             </p>
           </div>
@@ -180,7 +180,7 @@ export default function HlbCleanupSheet({
                                 onOpenInPhaseTwo(group.hlbKey);
                               }}
                             >
-                              Open Phase 2
+                              Open family details
                             </Button>
                           )}
                           {group.isValidHlb && tab === 'review' && !group.hasDuplicates && (

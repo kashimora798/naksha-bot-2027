@@ -133,7 +133,7 @@ describe('Step 8: Encrypted HLB .zip backup & verified restore', () => {
     const { session, state: savedState } = await createEncryptedVault(userId, passphrase, state, 30, false);
 
     const zipResult = await buildEncryptedHlbZipBackup(session, savedState, '0042', false);
-    expect(zipResult.fileName).toMatch(/^nakshabot-phase2-hlb-0042-\d{4}-\d{2}-\d{2}\.zip$/);
+    expect(zipResult.fileName).toMatch(/^nakshabot-backup-folder-0042-\d{4}-\d{2}-\d{2}\.zip$/);
 
     // Inspect manifest.json directly to ensure ZERO PII leaked outside ciphertext
     const rawEntries = readZipArchive(zipResult.zipBytes);
@@ -183,7 +183,7 @@ describe('Step 8: Unicode Bilingual Family Register PDF Export (Privacy-Sanitize
     const header = new TextDecoder().decode(pdfBytes.subarray(0, 5));
     expect(header).toBe('%PDF-');
     expect(pdfBytes.byteLength).toBeGreaterThan(1000);
-    expect(fileName).toMatch(/^nakshabot-hlb-0042-.*\.pdf$/);
+    expect(fileName).toMatch(/^nakshabot-folder-0042-.*\.pdf$/);
 
     // Devanagari transliteration helper avoids empty/garbled output
     expect(toPdfSafeText('सीता देवी')).toBe('seeta devee');
@@ -210,7 +210,7 @@ describe('Register PDF formats: plain words vs census answer codes', () => {
     const { payload, fileName, pdfBytes, format } = buildFamilyRegisterPdf(householdWithExtras(), false, { format: 'words' });
     expect(format).toBe('words');
     expect(payload.format).toBe('words');
-    expect(fileName).toMatch(/^nakshabot-hlb-0042-.*-words-\d{4}-\d{2}-\d{2}\.pdf$/);
+    expect(fileName).toMatch(/^nakshabot-folder-0042-.*-words-\d{4}-\d{2}-\d{2}\.pdf$/);
     expect(new TextDecoder().decode(pdfBytes.subarray(0, 5))).toBe('%PDF-');
 
     const grid = buildFamilyRegisterGrid(payload, 'words');
@@ -244,7 +244,7 @@ describe('Register PDF formats: plain words vs census answer codes', () => {
   it('codes format prints census answer codes with question-numbered headers', () => {
     const { payload, fileName, pdfBytes } = buildFamilyRegisterPdf(householdWithExtras(), false, { format: 'codes' });
     expect(payload.format).toBe('codes');
-    expect(fileName).toMatch(/^nakshabot-hlb-0042-.*-codes-\d{4}-\d{2}-\d{2}\.pdf$/);
+    expect(fileName).toMatch(/^nakshabot-folder-0042-.*-codes-\d{4}-\d{2}-\d{2}\.pdf$/);
     expect(new TextDecoder().decode(pdfBytes.subarray(0, 5))).toBe('%PDF-');
 
     const grid = buildFamilyRegisterGrid(payload, 'codes');
@@ -277,7 +277,7 @@ describe('Register PDF formats: plain words vs census answer codes', () => {
   it('defaults to words and keeps the legacy two-argument call working', () => {
     const { payload, fileName } = buildFamilyRegisterPdf(makeSampleHousehold('0042'), false);
     expect(payload.format).toBe('words');
-    expect(fileName).toMatch(/^nakshabot-hlb-0042-.*\.pdf$/);
+    expect(fileName).toMatch(/^nakshabot-folder-0042-.*\.pdf$/);
     expect(prepareFamilyRegisterExportData(makeSampleHousehold('0042')).format).toBe('words');
   });
 
@@ -342,7 +342,7 @@ describe('HLB-wide register PDF', () => {
       const { pdfBytes, fileName, payload } = buildHlbRegisterPdf(hlbFamilies(), '0042', false, { format });
       expect(new TextDecoder().decode(pdfBytes.subarray(0, 5))).toBe('%PDF-');
       expect(pdfBytes.byteLength).toBeGreaterThan(1000);
-      expect(fileName).toMatch(new RegExp(`^nakshabot-hlb-0042-register-${format}-\\d{4}-\\d{2}-\\d{2}\\.pdf$`));
+      expect(fileName).toMatch(new RegExp(`^nakshabot-folder-0042-register-${format}-\\d{4}-\\d{2}-\\d{2}\\.pdf$`));
       expect(payload.sensitiveIdsRedacted).toBe(true);
 
       const text = pdfText(pdfBytes);

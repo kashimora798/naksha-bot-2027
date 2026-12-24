@@ -56,7 +56,7 @@ export default function FamilyTreePanel({ family, onEditMember, onSwapHead }: Fa
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--color-ink-secondary)]">
           <span className="inline-flex items-center gap-1 rounded-full bg-[var(--color-surface-2)] px-2.5 py-1 font-bold text-[var(--color-ink)]">
             <Icon name="tree" size={13} className="text-[var(--color-accent)]" />
-            {tree.tiers.length} {tree.tiers.length === 1 ? 'tier' : 'tiers'}
+            {tree.tiers.length} {tree.tiers.length === 1 ? 'level' : 'levels'}
           </span>
           <span className="rounded-full bg-[var(--color-surface-2)] px-2.5 py-1 font-semibold">
             {tree.totalMembers} {tree.totalMembers === 1 ? 'member' : 'members'}
@@ -93,13 +93,13 @@ export default function FamilyTreePanel({ family, onEditMember, onSwapHead }: Fa
       {pendingCandidate && (
         <div
           role="region"
-          aria-label="Confirm head of household change"
+          aria-label="Confirm head of family change"
           className="mb-5 rounded-[var(--radius-lg)] border border-[var(--color-accent)]/30 bg-[var(--color-accent-tint)]/60 p-4"
         >
           <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
             <div className="min-w-0 flex-1">
               <p className="text-xs font-black text-[var(--color-ink)]">
-                Make {memberName(pendingCandidate)} the Head of Household?
+                Make {memberName(pendingCandidate)} the head of the family?
               </p>
               <p className="mt-1 text-[11px] leading-relaxed text-[var(--color-ink-secondary)]">
                 Relationships for {swapPreview.length} {swapPreview.length === 1 ? 'member' : 'members'} will recalculate locally on this device:

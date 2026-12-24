@@ -300,13 +300,13 @@ export async function buildEncryptedHlbZipBackup(
     sensitiveIdsRedacted: !sensitiveIdRetentionAuthorized,
     envelopeFile: 'vault-backup.enc.json',
     envelopeSha256,
-    notice: 'NakshaBot Phase 2 encrypted HLB backup. Arrangement records only — not identity or document verification.',
+    notice: 'NakshaBot encrypted family backup. Arrangement records only — not identity or document verification.',
   };
 
   const readme = [
-    'NakshaBot Phase 2 — Encrypted HLB Backup Archive',
-    '================================================',
-    `HLB Code: ${normalizedHlb}`,
+    'NakshaBot — Encrypted Family Backup',
+    '===================================',
+    `Folder: ${normalizedHlb}`,
     `Exported At: ${manifest.exportedAt}`,
     `Households: ${manifest.householdCount} | Members: ${manifest.memberCount} | Attached Docs: ${manifest.documentCount}`,
     `Encryption: ${manifest.encryption}`,
@@ -317,8 +317,8 @@ export async function buildEncryptedHlbZipBackup(
     '  - vault-backup.enc.json AES-256-GCM encrypted zero-knowledge payload',
     '',
     'HOW TO RESTORE:',
-    '  1. Open NakshaBot Phase 2 and unlock your vault.',
-    '  2. Open "Encrypted vault & privacy" -> "Restore encrypted backup (.zip or .nakshavault.json)".',
+    '  1. Open NakshaBot and sign in.',
+    '  2. Open Account -> "Safety & backup" -> "Restore from backup file".',
     '  3. Choose this .zip file and enter the passphrase that encrypted it.',
   ].join('\n');
 
@@ -330,7 +330,7 @@ export async function buildEncryptedHlbZipBackup(
 
   const dateTag = manifest.exportedAt.slice(0, 10);
   return {
-    fileName: `nakshabot-phase2-hlb-${normalizedHlb}-${dateTag}.zip`,
+    fileName: `nakshabot-backup-folder-${normalizedHlb}-${dateTag}.zip`,
     zipBytes,
     manifest,
   };
@@ -773,7 +773,7 @@ const PDF_MARGIN_X = 14;
 
 const REGISTER_FORMAT_TITLES: Record<RegisterExportFormat, { english: string; hindi: string; hint: string }> = {
   words: { english: 'Plain words', hindi: 'सरल शब्दों में', hint: 'Answers in plain words' },
-  codes: { english: 'Census answer codes', hindi: 'जनगणना उत्तर कोड', hint: 'Copy these codes onto the paper form' },
+  codes: { english: 'Census answer codes', hindi: 'जनगणना उत्तर कोड', hint: 'Code numbers used on the census form' },
 };
 
 function privacyBadgeLine(sensitiveIdsRedacted: boolean): string {
@@ -821,7 +821,7 @@ function stampRegisterFooters(doc: jsPDF): void {
     doc.setFontSize(7.5);
     doc.setTextColor(100, 116, 139);
     doc.text(
-      'NakshaBot Phase 2 - Information arrangement draft only (not identity or document verification). Sensitive IDs masked by default.',
+      'NakshaBot - Information arrangement draft only (not identity or document verification). Sensitive IDs masked by default.',
       PDF_MARGIN_X,
       pageHeight - 8,
     );
@@ -849,7 +849,7 @@ export interface FamilyRegisterPdfResult {
 
 /**
  * One household register PDF: overview grid (register order) + one Q1–Q40 page per member.
- * File name: `nakshabot-hlb-<HLB>-<family>-<words|codes>-<YYYY-MM-DD>.pdf`.
+ * File name: `nakshabot-folder-<HLB>-<family>-<words|codes>-<YYYY-MM-DD>.pdf`.
  */
 export function buildFamilyRegisterPdf(
   family: FamilyRecord,
@@ -865,13 +865,13 @@ export function buildFamilyRegisterPdf(
     doc,
     14,
     {
-      title: `नक्शाबॉट फेज़ 2 · परिवार रजिस्टर (${payload.familyName})`,
-      subtitle: `HLB ${payload.hlb} · ${payload.memberCount} Member${payload.memberCount === 1 ? '' : 's'} · ${formatTitle.english} / ${formatTitle.hindi}`,
+      title: `नक्शाबॉट · परिवार रजिस्टर (${payload.familyName})`,
+      subtitle: `Folder ${payload.hlb} · ${payload.memberCount} Member${payload.memberCount === 1 ? '' : 's'} · ${formatTitle.english} / ${formatTitle.hindi}`,
       badge: privacyBadgeLine(payload.sensitiveIdsRedacted),
     },
     {
-      title: `NakshaBot Phase 2 - Family Register (${toPdfSafeText(payload.familyName)}) - ${formatTitle.english}`,
-      subtitle: `HLB ${payload.hlb} | ${payload.memberCount} member(s) | Exported ${payload.exportedAt.slice(0, 10)} | ${
+      title: `NakshaBot - Family Register (${toPdfSafeText(payload.familyName)}) - ${formatTitle.english}`,
+      subtitle: `Folder ${payload.hlb} | ${payload.memberCount} member(s) | Exported ${payload.exportedAt.slice(0, 10)} | ${
         payload.sensitiveIdsRedacted ? 'Sensitive IDs masked' : 'Authorized ID retention'
       }`,
     },
@@ -898,7 +898,7 @@ export function buildFamilyRegisterPdf(
       {
         title: `सदस्य #${member.order}: ${member.displayName}${member.isHead ? ' (मुखिया / HEAD)' : ''}`,
         subtitle: `${member.relationPlain} · ${member.ageLabel} · ${member.genderPlain}`,
-        badge: `HLB ${payload.hlb} · Q1–Q40 · ${formatTitle.hint}`,
+        badge: `Folder ${payload.hlb} · Q1–Q40 · ${formatTitle.hint}`,
       },
       {
         title: `Member #${member.order}: ${toPdfSafeText(member.displayName)}${member.isHead ? ' (HEAD)' : ''}`,
@@ -927,7 +927,7 @@ export function buildFamilyRegisterPdf(
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '') || 'family';
-  const fileName = `nakshabot-hlb-${safeFileToken(payload.hlb, 'HLB')}-${safeSlug}-${format}-${payload.exportedAt.slice(0, 10)}.pdf`;
+  const fileName = `nakshabot-folder-${safeFileToken(payload.hlb, 'folder')}-${safeSlug}-${format}-${payload.exportedAt.slice(0, 10)}.pdf`;
   const pdfBytes = new Uint8Array(doc.output('arraybuffer'));
 
   return { doc, fileName, payload, pdfBytes, format };
@@ -1063,7 +1063,7 @@ export interface HlbRegisterPdfResult {
 /**
  * One landscape PDF listing every (non-sample) household of an HLB with its members in
  * register order. Sensitive IDs stay masked unless retention is authorized.
- * File name: `nakshabot-hlb-<HLB>-register-<words|codes>-<YYYY-MM-DD>.pdf`.
+ * File name: `nakshabot-folder-<HLB>-register-<words|codes>-<YYYY-MM-DD>.pdf`.
  */
 export function buildHlbRegisterPdf(
   families: FamilyRecord[],
@@ -1082,12 +1082,12 @@ export function buildHlbRegisterPdf(
     doc,
     12,
     {
-      title: `नक्शाबॉट फेज़ 2 · HLB ${payload.hlb} · सभी परिवार रजिस्टर`,
-      subtitle: `HLB ${payload.hlb} · ${householdsLabel} · ${personsLabel} · ${formatTitle.english} / ${formatTitle.hindi}`,
+      title: `नक्शाबॉट · फ़ोल्डर ${payload.hlb} · सभी परिवार रजिस्टर`,
+      subtitle: `Folder ${payload.hlb} · ${householdsLabel} · ${personsLabel} · ${formatTitle.english} / ${formatTitle.hindi}`,
       badge: privacyBadgeLine(payload.sensitiveIdsRedacted),
     },
     {
-      title: `NakshaBot Phase 2 - HLB ${payload.hlb} Household Register - ${formatTitle.english}`,
+      title: `NakshaBot - Folder ${payload.hlb} Family Register - ${formatTitle.english}`,
       subtitle: `${householdsLabel} | ${personsLabel} | Exported ${payload.exportedAt.slice(0, 10)} | ${
         payload.sensitiveIdsRedacted ? 'Sensitive IDs masked' : 'Authorized ID retention'
       }`,
@@ -1099,7 +1099,7 @@ export function buildHlbRegisterPdf(
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(11);
     doc.setTextColor(71, 85, 105);
-    doc.text(`No households recorded for HLB ${toPdfSafeText(payload.hlb)} yet.`, PDF_MARGIN_X, cursorY + 6);
+    doc.text(`No families saved in folder ${toPdfSafeText(payload.hlb)} yet.`, PDF_MARGIN_X, cursorY + 6);
   } else {
     const body: RowInput[] = [];
     for (const section of grid.sections) {
@@ -1129,7 +1129,7 @@ export function buildHlbRegisterPdf(
 
   stampRegisterFooters(doc);
 
-  const fileName = `nakshabot-hlb-${safeFileToken(payload.hlb, 'HLB')}-register-${format}-${payload.exportedAt.slice(0, 10)}.pdf`;
+  const fileName = `nakshabot-folder-${safeFileToken(payload.hlb, 'folder')}-register-${format}-${payload.exportedAt.slice(0, 10)}.pdf`;
   const pdfBytes = new Uint8Array(doc.output('arraybuffer'));
   return { doc, fileName, payload, pdfBytes, format };
 }

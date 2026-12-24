@@ -103,7 +103,7 @@ export default function ConsentSheet({
             OCR runs on your device and turns text into editable suggestions. You review and correct every field before saving.
           </ConsentPoint>
           <ConsentPoint icon="lock" title="Encrypted local vault & masked IDs">
-            Drafts are encrypted with AES-256-GCM inside IndexedDB. Full Aadhaar, voter ID, passport, licence, and bank account numbers are masked out of storage and exports by default.
+            Drafts are encrypted with AES-256-GCM inside IndexedDB. Full Aadhaar, voter ID, passport, licence, and bank account numbers are masked in records and exports by default. Scanned photos show them as printed; they are encrypted, stay on this phone, and are deleted with the family.
           </ConsentPoint>
           <ConsentPoint icon="hlb" title={`HLB ${hlb || '—'} · Revocable & retention-bound`}>
             Consent is scoped to HLB {hlb || '—'}. You can revoke consent, lock the vault, or wipe local records at any time from the Vault sheet.
@@ -153,7 +153,7 @@ export default function ConsentSheet({
           <ConsentCheckbox
             checked={ackSensitiveIds}
             onChange={setAckSensitiveIds}
-            text="I understand full Aadhaar and other sensitive identifiers are masked and kept out of storage and exports unless explicitly authorized by policy."
+            text="I understand full Aadhaar and other sensitive identifiers are masked in records and exports unless explicitly authorized by policy, and that the encrypted photos on this phone still show them."
           />
           <ConsentCheckbox
             checked={ackRetention}

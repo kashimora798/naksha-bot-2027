@@ -74,7 +74,7 @@ export default function SignUpScreen() {
           Create an account
         </h2>
         <p className="mt-2 text-center text-sm text-slate-600">
-          Join the 2027 Census Mapping &amp; Household Arrangement Platform
+          Keep your family details and maps in one place
         </p>
       </div>
 

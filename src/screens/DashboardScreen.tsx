@@ -605,12 +605,12 @@ export default function DashboardScreen({
           </section>
         )}
 
-        {/* ── Phase 2: Household Survey Entry & HLB Cleanup Bar ── */}
+        {/* ── Family data entry & HLB cleanup bar ── */}
         <section className="rounded-[var(--radius-lg)] border border-[var(--color-accent)]/25 bg-gradient-to-r from-[var(--color-accent-tint)]/70 via-[var(--color-surface)] to-[var(--color-surface)] p-4 sm:p-5 shadow-[var(--shadow-sm)]">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <Badge variant="accent" size="sm">Phase 2 · Household Survey</Badge>
+                <Badge variant="accent" size="sm">Family data</Badge>
                 <span className="text-xs font-semibold text-[var(--color-ink-secondary)]">
                   {hlbRegistry.activeReady.length} ready HLB{hlbRegistry.activeReady.length === 1 ? '' : 's'}
                 </span>
@@ -621,10 +621,10 @@ export default function DashboardScreen({
                 )}
               </div>
               <h3 className="mt-1.5 text-base font-bold font-public-sans text-[var(--color-ink)]">
-                Organise household records for your clean Phase 1 HLBs
+                Keep family details in one place
               </h3>
               <p className="mt-0.5 text-xs text-[var(--color-ink-secondary)]">
-                Launch Phase 2 directly from a deduplicated HLB, or review duplicate, incomplete, and invalid drafts first.
+                Open family details for any finished map, or clean up duplicate and unfinished maps first.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -644,7 +644,7 @@ export default function DashboardScreen({
                   navigate(firstReady ? `/phase-two?hlb=${encodeURIComponent(firstReady)}` : '/phase-two');
                 }}
               >
-                Open Phase 2 →
+                Open family details →
               </Button>
             </div>
           </div>

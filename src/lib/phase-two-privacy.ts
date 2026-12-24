@@ -53,6 +53,17 @@ export function isSensitiveIdField(key: string): key is SensitiveIdFieldKey {
 }
 
 /**
+ * True when a value needs no masking: it is masked already, or it is an answer rather
+ * than a number ("Available", or how many bank accounts a person has).
+ */
+function isMaskedOrHarmless(fieldKey: string, value: string): boolean {
+  if (/^(XXXX\sXXXX\s\d{4}|••••[\w-]{0,4}|REDACTED)$/i.test(value)) return true;
+  if (fieldKey === 'drivingLicence') return /^(?:available|not available|not stated)$/i.test(value);
+  if (fieldKey === 'bankAccounts') return /^\d{1,2}$/.test(value);
+  return false;
+}
+
+/**
  * Mask a sensitive identifier so full Aadhaar, voter ID, passport, licence,
  * or bank account numbers are never stored or exported in plaintext.
  */
@@ -60,10 +71,7 @@ export function maskSensitiveIdentifier(fieldKey: string, rawValue: string): str
   const value = String(rawValue || '').trim();
   if (!value) return '';
 
-  // Already masked (idempotent)
-  if (/^(XXXX\sXXXX\s\d{4}|••••[\w-]{0,4}|REDACTED)$/i.test(value)) {
-    return value;
-  }
+  if (isMaskedOrHarmless(fieldKey, value)) return value;
 
   if (fieldKey === 'aadhaarNumber') {
     const digits = value.replace(/\D/g, '');
@@ -81,23 +89,36 @@ export function maskSensitiveIdentifier(fieldKey: string, rawValue: string): str
 }
 
 /**
- * Redact full Aadhaar numbers (12 digits), PAN numbers, and long bank account
- * digit runs from raw OCR/pasted document text before storage or export.
+ * Redact Aadhaar numbers, VIDs, PAN, voter ID, licence, passport and long account
+ * numbers from raw OCR/pasted text before storage, display or export.
+ * OCR often mixes Hindi digits or look-alike letters into a number, so those count too.
  */
 export function redactRawOcrText(rawText: string): string {
   if (!rawText) return '';
-  let text = String(rawText);
+  // Same length as the input, so Hindi digits cannot hide a number.
+  let text = String(rawText).replace(/[०-९]/g, d => String('०१२३४५६७८९'.indexOf(d)));
+  const mostlyDigits = (value: string, least: number) => value.replace(/\D/g, '').length >= least;
 
-  // 12-digit Aadhaar patterns (with optional spaces or hyphens: 1234 5678 9012 or 1234-5678-9012 or 123456789012)
-  text = text.replace(/\b(\d{4})[\s-]?(\d{4})[\s-]?(\d{4})\b/g, (_match, _g1, _g2, g3: string) => {
-    return `XXXX XXXX ${g3}`;
-  });
+  // 16-digit VID, then 12-digit Aadhaar, with optional spaces or hyphens.
+  text = text.replace(/\b(?:\d{4}[\s-]?){3}\d{4}\b/g, match => `XXXX XXXX XXXX ${match.slice(-4)}`);
+  text = text.replace(/(?<![A-Za-z0-9])([0-9OoIl|SBZ]{4})[\s-]?([0-9OoIl|SBZ]{4})[\s-]?([0-9OoIl|SBZ]{4})(?![A-Za-z0-9])/g, (match, _g1, _g2, g3: string) =>
+    (mostlyDigits(match, 9) ? `XXXX XXXX ${g3}` : match));
 
-  // 10-character Indian PAN pattern (e.g. ABCDE1234F)
+  // 10-character PAN (ABCDE1234F)
   text = text.replace(/\b([A-Z]{5})(\d{4})([A-Z])\b/g, 'XXXXX****$3');
 
+  // Driving licence (UP78 20110047312)
+  text = text.replace(/\b[A-Z]{2}[\s-]?\d{2}[\s-]?(?:19|20)\d{2}[\s-]?\d{7}\b/g, match => `••••${match.slice(-4)}`);
+
+  // Voter ID: three letters and seven digits, where O may stand for 0.
+  text = text.replace(/\b[A-Z][A-Z0-9]{2}\s?[0-9OISB]{7}\b/g, match =>
+    (mostlyDigits(match.slice(-7), 5) && /^[A-Z]{2}/.test(match) ? `••••${match.slice(-4)}` : match));
+
+  // Passport: one letter and seven digits.
+  text = text.replace(/\b[A-Z]\d{7}\b/g, match => `••••${match.slice(-4)}`);
+
   // Long numeric bank/account identifiers (11 to 18 contiguous digits)
-  text = text.replace(/\b\d{11,18}\b/g, (match) => `••••${match.slice(-4)}`);
+  text = text.replace(/\b\d{11,18}\b/g, match => `••••${match.slice(-4)}`);
 
   return text;
 }
@@ -167,7 +188,7 @@ export function containsUnmaskedSensitiveId(family: FamilyRecord): boolean {
       const trimmed = String(val || '').trim();
       if (!trimmed) continue;
       if (aadhaarPattern.test(trimmed)) return true;
-      if (isSensitiveIdField(key) && !/^(XXXX\sXXXX\s\d{4}|••••[\w-]{0,4}|REDACTED)$/i.test(trimmed)) {
+      if (isSensitiveIdField(key) && !isMaskedOrHarmless(key, trimmed)) {
         return true;
       }
     }

@@ -1,6 +1,6 @@
 import { supabase } from './supabase';
 
-export const ACCOUNT_CONSENT_VERSION = 'account-consent-v2';
+export const ACCOUNT_CONSENT_VERSION = 'account-consent-v3';
 export const ACCOUNT_CONSENT_PURPOSE = 'platform_data_arrangement';
 
 const PENDING_PREAUTH_KEY = 'nakshabot_pending_account_consent_v1';
@@ -34,18 +34,18 @@ export const ACCOUNT_CONSENT_ITEMS: Array<{
 }> = [
   {
     key: 'arrangementOnlyNotVerification',
-    title: 'For arranging census work only',
-    detail: 'NakshaBot helps you draw HLB maps and arrange family details. It does not verify anyone’s identity or documents. · यह केवल काम व्यवस्थित करने के लिए है, पहचान जाँच के लिए नहीं।',
+    title: 'For arranging details only',
+    detail: 'NakshaBot helps you keep family details in one place, sort them, make a family tree and draw maps. It does not verify anyone’s identity or documents. · यह केवल जानकारी व्यवस्थित करने के लिए है, पहचान जाँच के लिए नहीं।',
   },
   {
     key: 'voluntaryAndUserControlled',
-    title: 'I record a family only after they agree',
-    detail: 'I will tell each family why I am noting their details and record only those who agree. I can export or delete records at any time. · परिवार की सहमति के बाद ही जानकारी लिखूँगा/लिखूँगी।',
+    title: 'I add people only after they agree',
+    detail: 'I will tell people why I am keeping their details and add only those who agree. I can export or delete records at any time. · लोगों की सहमति के बाद ही उनकी जानकारी लिखूँगा/लिखूँगी।',
   },
   {
     key: 'sensitiveIdsMaskedByDefault',
     title: 'Records are protected automatically',
-    detail: 'Family records are encrypted on this phone and full Aadhaar and other ID numbers are masked. Nobody else, including NakshaBot, can read them. · डेटा अपने-आप सुरक्षित (एन्क्रिप्ट) रहता है।',
+    detail: 'Family records and scanned photos are encrypted on this phone. ID numbers are masked in the records; the photos show them as printed and stay on this phone. Nobody else, including NakshaBot, can read them, except when you ask for online help: “Translate” sends that person’s details, and “Describe work” sends your description, to an online service. ID and phone numbers are left out. · डेटा और फ़ोटो सुरक्षित (एन्क्रिप्ट) रहते हैं। केवल “Translate” और “काम बताएं” इस्तेमाल करने पर वह जानकारी ऑनलाइन सेवा को जाती है।',
   },
 ];
 
